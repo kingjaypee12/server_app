@@ -43,9 +43,15 @@ if (-not $SkipBuild) {
   $env:TAURI_SIGNING_PRIVATE_KEY = [IO.File]::ReadAllText($KeyPath)
   if ($null -eq $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD) { $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = "" }
   try {
+    # Tauri prints progress on stderr. Windows PowerShell 5.1 turns that into a terminating error under
+    # "Stop", so judge the build by its exit code instead.
+    $ErrorActionPreference = "Continue"
     npx tauri build --bundles nsis
-    if ($LASTEXITCODE -ne 0) { throw "tauri build failed (exit $LASTEXITCODE)." }
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = "Stop"
+    if ($code -ne 0) { throw "tauri build failed (exit $code)." }
   } finally {
+    $ErrorActionPreference = "Stop"
     Remove-Item Env:\TAURI_SIGNING_PRIVATE_KEY -ErrorAction SilentlyContinue
   }
 }
