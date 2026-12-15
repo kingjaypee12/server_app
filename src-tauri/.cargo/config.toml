@@ -1,0 +1,6 @@
+# Keep memory use low: this machine ran out of paging file on parallel builds.
+[build]
+jobs = 2
+
+[profile.dev]
+debug = 0

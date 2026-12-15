@@ -1,0 +1,98 @@
+[
+  {
+    "id": "caddy",
+    "name": "Caddy",
+    "version": "2.11.9",
+    "url": "https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_windows_amd64.zip",
+    "sha256": "ad93112d335ee687100c4c9f11bced16ca590377976b7fe7883882b9e797e472",
+    "exe": "caddy.exe"
+  },
+  {
+    "id": "php",
+    "name": "PHP",
+    "version": "8.4.28",
+    "url": "https://windows.php.net/downloads/releases/php-8.4.28-nts-Win32-vs17-x64.zip",
+    "sha256": "c1f9280588b7b6ad7b518969022f0b0175f106fab9d0639ad0e4ce7cd47ac1ed",
+    "exe": "php-cgi.exe"
+  },
+  {
+    "id": "php83",
+    "name": "PHP",
+    "version": "8.3.37",
+    "url": "https://windows.php.net/downloads/releases/php-8.3.37-nts-Win32-vs16-x64.zip",
+    "sha256": "38808a798485e1c0938dfcce7e942131415fc6c7834f83a5a85a4c4edb5539d6",
+    "exe": "php-cgi.exe"
+  },
+  {
+    "id": "php85",
+    "name": "PHP",
+    "version": "8.5.13",
+    "url": "https://windows.php.net/downloads/releases/php-8.5.13-nts-Win32-vs17-x64.zip",
+    "sha256": "4ae6c72bc0ca4f6b8f3e9b107874bae0135699f3aabe6c26a1f6103d040eea97",
+    "exe": "php-cgi.exe"
+  },
+  {
+    "id": "mariadb",
+    "name": "MariaDB",
+    "version": "11.8.9",
+    "url": "https://downloads.mariadb.org/rest-api/mariadb/11.8.9/mariadb-11.8.9-winx64.zip",
+    "sha256": "830c46727d9278eae212ae3eca44eeb9e71b2a68704e95f344a64fba7b1963f5",
+    "exe": "bin/mariadbd.exe"
+  },
+  {
+    "id": "redis",
+    "name": "Redis",
+    "version": "5.0.14.1",
+    "url": "https://github.com/tporadowski/redis/releases/download/v5.0.14.1/Redis-x64-5.0.14.1.zip",
+    "sha256": null,
+    "exe": "redis-server.exe"
+  },
+  {
+    "id": "mailpit",
+    "name": "Mailpit",
+    "version": "1.34.1",
+    "url": "https://github.com/axllent/mailpit/releases/download/v1.34.1/mailpit-windows-amd64.zip",
+    "sha256": "6a562cb4d37d5806fa024e0614de7513e0b132934d47bd9b249bed1ff31eced3",
+    "exe": "mailpit.exe"
+  },
+  {
+    "id": "postgresql",
+    "name": "PostgreSQL",
+    "version": "18.7",
+    "url": "https://get.enterprisedb.com/postgresql/postgresql-18.7-3-windows-x64-binaries.zip",
+    "sha256": "94467cc84fef454fd38706fe22596065bf3deab6e45e3514e8aeae5111db6523",
+    "exe": "bin/postgres.exe"
+  },
+  {
+    "id": "ollama",
+    "name": "Ollama",
+    "version": "0.40.21",
+    "url": "https://github.com/ollama/ollama/releases/download/v0.40.21/ollama-windows-amd64.zip",
+    "sha256": "fa72024c5efea1161a595d09838e045f2a100feb8ab0c01f4d5b3c9d92c64130",
+    "exe": "ollama.exe"
+  },
+  {
+    "id": "nginx",
+    "name": "Nginx",
+    "version": "1.30.8",
+    "url": "https://nginx.org/download/nginx-1.30.8.zip",
+    "sha256": "ccd0c03ff665d4534e6595e455624ededc9eeb11a81a6a128920fcc928be1151",
+    "exe": "nginx.exe"
+  },
+  {
+    "id": "apache",
+    "name": "Apache",
+    "version": "2.4.71",
+    "url": "https://www.apachelounge.com/download/VS18/binaries/httpd-2.4.71-261112-Win64-VS18.zip",
+    "sha256": "44961a929dff16b767b3adbcea55760a942a00239b2891dc55806be34029e1fc",
+    "exe": "Apache24/bin/httpd.exe"
+  },
+  {
+    "id": "mkcert",
+    "name": "mkcert",
+    "version": "1.4.4",
+    "url": "https://github.com/FiloSottile/mkcert/releases/download/v1.4.4/mkcert-v1.4.4-windows-amd64.exe",
+    "sha256": "d2660b50a9ed59eada480750561c96abc2ed4c9a38c6a24d93e30e0977631398",
+    "exe": "mkcert.exe"
+  }
+]

@@ -1,0 +1,31 @@
+/* Design tokens from the ServerApp frontend spec (section 2).
+   Tailwind v4 turns each `--color-*` into utilities, e.g. `bg-panel-bg`, `text-text-secondary`.
+   Change colours here only; components use the semantic names. */
+@theme {
+  --font-sans: "Inter Variable", "Segoe UI", system-ui, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Code", Consolas, monospace;
+
+  --color-app-bg: #111827;
+  --color-sidebar-bg: #0b1220;
+  --color-panel-bg: #1f2937;
+  --color-panel-hover: #273449;
+  --color-surface-muted: #182233;
+  --color-border-subtle: #374151;
+  --color-border-strong: #4b5563;
+
+  --color-text-primary: #f9fafb;
+  --color-text-secondary: #9ca3af;
+  --color-text-muted: #6b7280;
+
+  --color-accent-lime: #a3e635;
+  --color-accent-lime-strong: #84cc16;
+  --color-accent-lime-soft: #365314;
+
+  --color-success: #22c55e;
+  --color-warning: #f59e0b;
+  --color-danger: #ef4444;
+  --color-info: #38bdf8;
+
+  --radius-card: 0.75rem;
+  --radius-control: 0.5rem;
+}
