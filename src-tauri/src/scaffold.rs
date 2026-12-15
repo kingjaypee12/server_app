@@ -4,8 +4,9 @@
 //! each checked against the SHA-256 its publisher posts next to it. Command output is
 //! streamed line by line to the UI so a minutes-long `composer create-project` is not a black box.
 
-use crate::{config_gen, packages, paths::AppPaths, services::hide_window};
+use crate::{config_gen, databases, packages, paths::AppPaths, services::hide_window};
 use serde::{Deserialize, Serialize, Serializer};
+use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -20,12 +21,15 @@ const COMPOSER_URL: &str = "https://getcomposer.org/download/latest-stable/compo
 const COMPOSER_SUM_URL: &str = "https://getcomposer.org/download/latest-stable/composer.phar.sha256sum";
 const CACERT_URL: &str = "https://curl.se/ca/cacert.pem";
 const CACERT_SUM_URL: &str = "https://curl.se/ca/cacert.pem.sha256";
+const WORDPRESS_URL: &str = "https://wordpress.org/latest.zip";
+const WORDPRESS_SUM_URL: &str = "https://wordpress.org/latest.zip.sha1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ScaffoldKind {
     Laravel,
     Vue,
+    Wordpress,
 }
 
 /// Progress streamed to the UI.
@@ -56,6 +60,8 @@ pub enum ScaffoldError {
     Io(#[from] io::Error),
     #[error("package error: {0}")]
     Package(#[from] packages::PackageError),
+    #[error("{0}")]
+    Database(String),
 }
 
 impl Serialize for ScaffoldError {
@@ -180,6 +186,107 @@ fn npm(args: &[&str], cwd: &Path) -> Command {
     cmd
 }
 
+/// The database a new WordPress folder gets: `wp_` plus the folder name with anything odd turned into `_`.
+pub fn wordpress_db_name(folder: &str) -> String {
+    let body: String = folder.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
+    let mut name = format!("wp_{body}");
+    name.truncate(64);
+    name
+}
+
+/// 64 random characters for one WordPress key/salt. Only characters that are safe inside a PHP
+/// single-quoted string, so no escaping is ever needed.
+fn random_salt() -> io::Result<String> {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.,;:!@#%^&*()[]{}~|";
+    let mut raw = [0u8; 64];
+    getrandom::fill(&mut raw).map_err(|e| io::Error::other(e.to_string()))?;
+    // 256 is not a multiple of the alphabet size; the slight bias is irrelevant for a local dev salt.
+    Ok(raw.iter().map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char).collect())
+}
+
+/// Turn WordPress's `wp-config-sample.php` into a working config for the local MariaDB:
+/// root with no password, unique salts, debug logging to `wp-content/debug.log` (never shown on the page).
+pub fn wordpress_config(sample: &str, db_name: &str, port: u16, mut salt: impl FnMut() -> String) -> String {
+    let mut out = sample
+        .replace("database_name_here", db_name)
+        .replace("username_here", "root")
+        .replace("password_here", "")
+        .replace("'localhost'", &format!("'127.0.0.1:{port}'"));
+    while out.contains("put your unique phrase here") {
+        out = out.replacen("put your unique phrase here", &salt(), 1);
+    }
+    let extras = "define( 'WP_DEBUG', true );\ndefine( 'WP_DEBUG_LOG', true );\ndefine( 'WP_DEBUG_DISPLAY', false );\ndefine( 'FS_METHOD', 'direct' );\n";
+    // The sample already defines WP_DEBUG (false); replace that line, or else add ours before the stop-editing marker.
+    if let Some(start) = out.find("define( 'WP_DEBUG', false );") {
+        out.replace_range(start..start + "define( 'WP_DEBUG', false );".len(), extras.trim_end());
+    } else if let Some(at) = out.find("/* That's all, stop editing!") {
+        out.insert_str(at, extras);
+    } else {
+        out.push_str(extras);
+    }
+    out
+}
+
+/// Download WordPress, check it against the SHA-1 wordpress.org publishes, unpack it into `target`,
+/// create its database and write `wp-config.php`. The browser installer (site title, admin user) is left to the user.
+async fn create_wordpress(
+    paths: &AppPaths,
+    target: &Path,
+    name: &str,
+    send: &impl Fn(ScaffoldEvent),
+) -> Result<(), ScaffoldError> {
+    let db = wordpress_db_name(name);
+    // Fail before downloading 44 MB if the database cannot be reached.
+    if !crate::services::port_accepts(config_gen::MYSQL_PORT) {
+        return Err(ScaffoldError::Database("MariaDB is not running. Start it on the Services page, then try again".into()));
+    }
+    send(ScaffoldEvent::Stage { label: "Downloading WordPress".into() });
+    let dl = |why: reqwest::Error| ScaffoldError::Download { what: "WordPress", why: why.to_string() };
+    let sums = reqwest::get(WORDPRESS_SUM_URL).await.map_err(dl)?.error_for_status().map_err(dl)?.text().await.map_err(dl)?;
+    let expected = sums.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    let bytes = reqwest::get(WORDPRESS_URL).await.map_err(dl)?.error_for_status().map_err(dl)?.bytes().await.map_err(dl)?;
+    let actual: String = Sha1::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    if actual != expected {
+        return Err(ScaffoldError::Checksum { what: "WordPress" });
+    }
+
+    send(ScaffoldEvent::Stage { label: "Unpacking WordPress".into() });
+    let zip = paths.packages.join("wordpress-latest.zip");
+    if let Some(dir) = zip.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    fs::write(&zip, &bytes)?;
+    let (zip_for_task, dest) = (zip.clone(), target.to_path_buf());
+    let unpacked = tokio::task::spawn_blocking(move || packages::extract_zip(&zip_for_task, &dest))
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let _ = fs::remove_file(&zip);
+    unpacked?;
+
+    send(ScaffoldEvent::Stage { label: "Creating the database and wp-config.php".into() });
+    let paths_for_db = paths.clone();
+    let db_for_task = db.clone();
+    tokio::task::spawn_blocking(move || databases::create(&paths_for_db, &db_for_task))
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))?
+        .map_err(|e| ScaffoldError::Database(e.to_string()))?;
+    let sample = fs::read_to_string(target.join("wp-config-sample.php"))?;
+    let mut salt_error = None;
+    let config = wordpress_config(&sample, &db, config_gen::MYSQL_PORT, || {
+        random_salt().unwrap_or_else(|e| {
+            salt_error = Some(e);
+            String::new()
+        })
+    });
+    if let Some(e) = salt_error {
+        return Err(e.into());
+    }
+    fs::write(target.join("wp-config.php"), config)?;
+    send(ScaffoldEvent::Line { text: format!("Database \"{db}\" created (user root, no password).") });
+    send(ScaffoldEvent::Line { text: "Open the site in your browser to finish the WordPress install (site title and admin account).".into() });
+    Ok(())
+}
+
 pub async fn create(
     paths: &AppPaths,
     kind: ScaffoldKind,
@@ -231,6 +338,7 @@ pub async fn create(
                 .await
                 .map_err(|e| io::Error::other(e.to_string()))??;
         }
+        ScaffoldKind::Wordpress => create_wordpress(paths, target, &name, &send).await?,
         ScaffoldKind::Vue => {
             let channel = on_event.clone();
             tokio::task::spawn_blocking(move || -> Result<(), ScaffoldError> {
@@ -283,5 +391,44 @@ mod tests {
         fs::create_dir_all(&empty).unwrap();
         assert!(validate_target(&empty).is_ok());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wordpress_config_fills_database_salts_and_debug_log() {
+        let sample = "define( 'DB_NAME', 'database_name_here' );\ndefine( 'DB_USER', 'username_here' );\ndefine( 'DB_PASSWORD', 'password_here' );\ndefine( 'DB_HOST', 'localhost' );\ndefine( 'AUTH_KEY',  'put your unique phrase here' );\ndefine( 'SECURE_AUTH_KEY',  'put your unique phrase here' );\ndefine( 'WP_DEBUG', false );\n/* That's all, stop editing! */\n";
+        let mut n = 0;
+        let c = wordpress_config(sample, "wp_blog", 3306, || {
+            n += 1;
+            format!("salt{n}")
+        });
+        assert!(c.contains("'DB_NAME', 'wp_blog'"));
+        assert!(c.contains("'DB_USER', 'root'"));
+        assert!(c.contains("'DB_PASSWORD', ''"));
+        assert!(c.contains("'DB_HOST', '127.0.0.1:3306'"));
+        assert!(c.contains("'AUTH_KEY',  'salt1'") && c.contains("'SECURE_AUTH_KEY',  'salt2'"));
+        assert!(!c.contains("put your unique phrase here"));
+        assert!(c.contains("define( 'WP_DEBUG', true );") && c.contains("'WP_DEBUG_LOG', true") && c.contains("'WP_DEBUG_DISPLAY', false"));
+        assert!(!c.contains("'WP_DEBUG', false"));
+    }
+
+    #[test]
+    fn wordpress_config_adds_debug_when_sample_lacks_it() {
+        let c = wordpress_config("<?php\n/* That's all, stop editing! */\n", "d", 3306, String::new);
+        assert!(c.contains("WP_DEBUG_LOG") && c.find("WP_DEBUG_LOG") < c.find("stop editing"));
+    }
+
+    #[test]
+    fn wordpress_database_names_are_valid() {
+        assert_eq!(wordpress_db_name("My-Blog.test"), "wp_my_blog_test");
+        assert!(databases::is_valid_name(&wordpress_db_name("a-b.c")));
+        assert!(wordpress_db_name(&"x".repeat(100)).len() <= 64);
+    }
+
+    #[test]
+    fn salts_are_unique_and_php_string_safe() {
+        let (a, b) = (random_salt().unwrap(), random_salt().unwrap());
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 64);
+        assert!(!a.contains('\'') && !a.contains('\\') && !a.contains('$') && !a.contains('"'));
     }
 }

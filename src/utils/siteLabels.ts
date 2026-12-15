@@ -5,6 +5,7 @@ export const SITE_TYPE_LABELS: Record<SiteType, string> = {
   static: "Static",
   spa: "SPA build",
   proxy: "Dev server",
+  php: "PHP / WordPress",
   unknown: "Site",
 };
 

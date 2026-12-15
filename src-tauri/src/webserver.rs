@@ -71,6 +71,9 @@ fn nginx_body(site: &Site, default_port: u16, fcgi_params: &str) -> String {
         SiteKind::Laravel => format!(
             "\troot \"{root}\";\n\tindex index.php;\n\tlocation / {{\n\t\ttry_files $uri $uri/ /index.php?$query_string;\n\t}}\n\tlocation ~ \\.php$ {{\n\t\tfastcgi_pass 127.0.0.1:{fastcgi_port};\n\t\tfastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;\n\t\tinclude \"{fcgi_params}\";\n\t}}\n\tlocation ~ /\\.(?!well-known) {{\n\t\tdeny all;\n\t}}\n"
         ),
+        SiteKind::Php => format!(
+            "\troot \"{root}\";\n\tindex index.php index.html;\n\tclient_max_body_size 64m;\n\tlocation / {{\n\t\ttry_files $uri $uri/ /index.php?$args;\n\t}}\n\tlocation ~ \\.php$ {{\n\t\tfastcgi_pass 127.0.0.1:{fastcgi_port};\n\t\tfastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;\n\t\tinclude \"{fcgi_params}\";\n\t}}\n\tlocation ~ /\\.(?!well-known) {{\n\t\tdeny all;\n\t}}\n"
+        ),
         SiteKind::Static if site.php.is_some() => format!(
             "\troot \"{root}\";\n\tindex index.php index.html index.htm;\n\tlocation / {{\n\t\ttry_files $uri $uri/ =404;\n\t}}\n\tlocation ~ \\.php$ {{\n\t\tfastcgi_pass 127.0.0.1:{fastcgi_port};\n\t\tfastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;\n\t\tinclude \"{fcgi_params}\";\n\t}}\n"
         ),
@@ -154,6 +157,9 @@ fn apache_body(site: &Site, default_port: u16) -> String {
     match site.kind {
         SiteKind::Laravel => format!(
             "DocumentRoot \"{root}\"\n<Directory \"{root}\">\n\tOptions -Indexes +FollowSymLinks\n\tAllowOverride None\n\tRequire all granted\n\tDirectoryIndex index.php\n\tFallbackResource /index.php\n</Directory>\n{php_handler}"
+        ),
+        SiteKind::Php => format!(
+            "DocumentRoot \"{root}\"\n<Directory \"{root}\">\n\tOptions -Indexes +FollowSymLinks\n\tAllowOverride None\n\tRequire all granted\n\tDirectoryIndex index.php index.html\n\tFallbackResource /index.php\n</Directory>\n{php_handler}"
         ),
         SiteKind::Static if site.php.is_some() => format!(
             "DocumentRoot \"{root}\"\n<Directory \"{root}\">\n\tOptions -Indexes +FollowSymLinks\n\tAllowOverride None\n\tRequire all granted\n\tDirectoryIndex index.php index.html\n</Directory>\n{php_handler}"
@@ -417,5 +423,16 @@ mod tests {
     fn only_known_web_servers_are_listed() {
         assert!(is_web_server("caddy") && is_web_server("nginx") && is_web_server("apache"));
         assert!(!is_web_server("php"));
+    }
+
+    #[test]
+    fn php_sites_route_pretty_urls_to_index_php_on_both_servers() {
+        let n = nginx(&[site(SiteKind::Php, r"C:\sites\wp", None, None)]);
+        assert!(n.contains("root \"C:/sites/wp\";"), "WordPress serves the folder itself, not public/");
+        assert!(n.contains("try_files $uri $uri/ /index.php?$args;"));
+        assert!(n.contains("fastcgi_pass"));
+        let a = apache(&[site(SiteKind::Php, r"C:\sites\wp", None, None)]);
+        assert!(a.contains("FallbackResource /index.php") && a.contains("DirectoryIndex index.php index.html"));
+        assert!(a.contains("proxy:fcgi://"));
     }
 }

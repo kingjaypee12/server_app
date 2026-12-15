@@ -33,7 +33,13 @@ fn newest_laravel_log(project: &Path) -> Option<PathBuf> {
         .map(|e| e.path())
 }
 
-/// The end of one of a site's logs: `access` (what the web server served) or `laravel` (the app's own log).
+/// WordPress writes its debug log here when `WP_DEBUG_LOG` is on (ServerApp's generated wp-config does).
+fn wordpress_log(project: &Path) -> Option<PathBuf> {
+    let file = project.join("wp-content").join("debug.log");
+    file.is_file().then_some(file)
+}
+
+/// The end of one of a site's logs: `access` (what the web server served), `laravel` or `wordpress` (the app's own log).
 pub fn read_log(paths: &AppPaths, domain: &str, source: &str) -> Result<(String, Option<PathBuf>), SiteError> {
     read_log_bytes(paths, domain, source, 64 * 1024)
 }
@@ -44,6 +50,7 @@ pub fn read_log_bytes(paths: &AppPaths, domain: &str, source: &str, max_bytes: u
     let file = match source {
         "access" => Some(site_log_file(&site_logs_dir(paths), domain)),
         "laravel" if site.kind == SiteKind::Laravel => newest_laravel_log(Path::new(&site.path)),
+        "wordpress" if site.kind == SiteKind::Php => wordpress_log(Path::new(&site.path)),
         _ => None,
     };
     let text = file.as_ref().map(|f| crate::services::tail(f, max_bytes)).unwrap_or_default();
@@ -64,6 +71,9 @@ pub enum SiteKind {
     Spa,
     /// Forward to a running dev server (e.g. `npm run dev` on port 5173).
     Proxy,
+    /// A PHP application served from the project folder itself, with pretty URLs routed to `index.php`
+    /// (WordPress and most other PHP apps).
+    Php,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -361,11 +371,15 @@ pub fn detect(path: &str) -> Result<Detection, SiteError> {
     let has_dist = dir.join("dist").join("index.html").is_file();
     let (kind, reason) = if dir.join("artisan").is_file() && dir.join("composer.json").is_file() {
         (SiteKind::Laravel, "Found artisan and composer.json: a Laravel project")
+    } else if dir.join("wp-config.php").is_file() || (dir.join("wp-load.php").is_file() && dir.join("wp-includes").is_dir()) {
+        (SiteKind::Php, "Found WordPress files: served with PHP, pretty permalinks work")
     } else if dir.join("package.json").is_file() && has_dist {
         (SiteKind::Spa, "Found package.json and a built dist/ folder: a single-page app")
     } else if dir.join("package.json").is_file() {
         (SiteKind::Proxy, "Found package.json without a build: run its dev server and proxy to it")
-    } else if dir.join("index.html").is_file() || dir.join("index.php").is_file() {
+    } else if dir.join("index.php").is_file() && !dir.join("index.html").is_file() {
+        (SiteKind::Php, "Found index.php: a PHP site")
+    } else if dir.join("index.html").is_file() {
         (SiteKind::Static, "Found index.html: a static site")
     } else {
         (SiteKind::Static, "No known project files found: serving the folder as static files")

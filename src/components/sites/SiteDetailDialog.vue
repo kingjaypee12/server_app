@@ -73,7 +73,7 @@ onMounted(() => dialog.value?.showModal());
             <dt class="text-text-secondary">Dev server</dt>
             <dd>127.0.0.1:{{ site.port }}</dd>
           </template>
-          <template v-if="site.type === 'laravel' || site.type === 'static'">
+          <template v-if="site.type === 'laravel' || site.type === 'php' || site.type === 'static'">
             <dt class="text-text-secondary"><label for="site-php">PHP</label></dt>
             <dd>
               <select

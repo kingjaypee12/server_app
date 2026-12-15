@@ -22,6 +22,7 @@ const scroller = ref<HTMLElement | null>(null);
 const tabs = computed(() => {
   const list: { id: SiteLogSource; label: string }[] = [{ id: "access", label: "Requests" }];
   if (props.site.type === "laravel") list.push({ id: "laravel", label: "Laravel log" });
+  if (props.site.type === "php") list.push({ id: "wordpress", label: "WordPress log" });
   return list;
 });
 const source = ref<SiteLogSource>("access");
@@ -70,7 +71,7 @@ onBeforeUnmount(() => window.clearInterval(timer));
 
 /** The dialog is modal and would cover the panel, so close it first. */
 function askAi() {
-  const log = source.value === "laravel" ? "Laravel log" : "request log";
+  const log = source.value === "laravel" ? "Laravel log" : source.value === "wordpress" ? "WordPress debug log" : "request log";
   emit("close");
   diagnose.openWith(`Read the ${log} (source ${source.value}) of ${props.site.domain}. Are there errors? Explain what they mean and what I should do.`);
 }
@@ -78,7 +79,9 @@ function askAi() {
 const empty = computed(() =>
   source.value === "laravel"
     ? "No Laravel log yet. It appears here when the app logs something (storage/logs)."
-    : props.site.type === "proxy"
+    : source.value === "wordpress"
+      ? "No WordPress log yet. It appears here when WordPress logs a PHP error or notice (wp-content/debug.log, needs WP_DEBUG_LOG on)."
+      : props.site.type === "proxy"
       ? "No requests logged yet. Open the site; the output of the dev server itself is in its terminal tab."
       : "No requests logged yet. Open the site in your browser and they show up here. Restart the web server once if this site was added before logs existed.",
 );

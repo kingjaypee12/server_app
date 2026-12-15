@@ -80,6 +80,10 @@ fn site_block(site: &Site, default_port: u16, site_logs: &Path) -> String {
         SiteKind::Laravel => {
             format!("\troot * \"{root}\"\n\tphp_fastcgi 127.0.0.1:{fastcgi_port}\n\tfile_server\n")
         }
+        // `php_fastcgi` also routes unknown URLs to index.php, which is what WordPress permalinks need.
+        SiteKind::Php => {
+            format!("\troot * \"{root}\"\n\tphp_fastcgi 127.0.0.1:{fastcgi_port}\n\tfile_server\n")
+        }
         // A static site only runs PHP when a version was chosen for it explicitly.
         SiteKind::Static if site.php.is_some() => {
             format!("\troot * \"{root}\"\n\tphp_fastcgi 127.0.0.1:{fastcgi_port}\n\tfile_server\n")
@@ -306,5 +310,13 @@ mod tests {
         assert_eq!(php_ini_name("php"), "php.ini");
         assert_eq!(php_ini_name("php83"), "php83.ini");
         assert!(is_php("php85") && !is_php("redis"));
+    }
+
+    #[test]
+    fn php_site_serves_its_own_folder_with_php() {
+        let s = site("wp.test", SiteKind::Php, r"C:\p\wp", None);
+        let c = caddyfile_content(Path::new("C:/www"), 9000, Path::new("C:/logs"), &[s]);
+        assert!(c.contains("root * \"C:/p/wp\"") && !c.contains("C:/p/wp/public"));
+        assert!(c.contains("php_fastcgi 127.0.0.1:9000"));
     }
 }

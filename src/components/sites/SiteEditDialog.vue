@@ -17,7 +17,7 @@ const emit = defineEmits<{ close: [] }>();
 const sites = useSitesStore();
 const services = useServicesStore();
 
-const TYPES = ["laravel", "static", "spa", "proxy"] as const;
+const TYPES = ["laravel", "php", "static", "spa", "proxy"] as const;
 const DEFAULT_DEV_COMMAND = "npm run dev";
 
 const form = reactive({
@@ -27,20 +27,21 @@ const form = reactive({
   port: String(props.site.port ?? 5173),
   devCommand: props.site.devCommand ?? "",
   // Laravel always has a version (default if unset); a static site only has one when it opted in ("" = none).
-  php: props.site.phpId ?? (props.site.type === "laravel" ? DEFAULT_PHP : ""),
+  php: props.site.phpId ?? (props.site.type === "laravel" || props.site.type === "php" ? DEFAULT_PHP : ""),
 });
 
 watch(
   () => form.type,
   (type) => {
-    if (type === "laravel" && !form.php) form.php = DEFAULT_PHP;
+    if ((type === "laravel" || type === "php") && !form.php) form.php = DEFAULT_PHP;
     else if (type === "static" && props.site.type !== "static") form.php = "";
   },
 );
 
 // Port, dev command and PHP only make sense for one type each, so only that type shows them.
 const isDevServer = computed(() => form.type === "proxy");
-const isLaravel = computed(() => form.type === "laravel");
+// Laravel and PHP/WordPress sites always run PHP, so they always have a version.
+const isLaravel = computed(() => form.type === "laravel" || form.type === "php");
 const isStatic = computed(() => form.type === "static");
 
 const portNumber = computed(() => Number(form.port));

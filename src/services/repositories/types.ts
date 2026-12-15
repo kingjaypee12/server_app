@@ -18,7 +18,7 @@ export interface ServiceRepository {
 /** What the wizard sends. Kept separate from SiteSummary: it is input, not display state. */
 export interface NewSite {
   domain: string;
-  type: "laravel" | "static" | "spa" | "proxy";
+  type: "laravel" | "static" | "spa" | "proxy" | "php";
   rootPath: string;
   port?: number;
   /** PHP service id for Laravel sites. */
@@ -35,11 +35,11 @@ export interface Detection {
 
 export type ScaffoldProgress = { kind: "stage"; label: string } | { kind: "line"; text: string };
 
-export type SiteLogSource = "access" | "laravel";
+export type SiteLogSource = "access" | "laravel" | "wordpress";
 
 export interface SiteRepository {
   /** Create a brand-new project in `target` (must not exist yet). Streams progress; rejects with the reason. */
-  scaffold(kind: "laravel" | "vue", target: string, php: string | undefined, onProgress: (p: ScaffoldProgress) => void): Promise<void>;
+  scaffold(kind: "laravel" | "vue" | "wordpress", target: string, php: string | undefined, onProgress: (p: ScaffoldProgress) => void): Promise<void>;
   list(): Promise<SiteSummary[]>;
   add(site: NewSite): Promise<void>;
   /** Change an existing site (it may get a new domain). Rejects with the reason. */

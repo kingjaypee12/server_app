@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref, watch } from "vue";
 import {
-  CircleAlert, CircleCheck, FileCode, FolderOpen, FolderSearch, Globe, LoaderCircle, Package, Server, TriangleAlert, X,
+  CircleAlert, CircleCheck, FileCode, FolderOpen, FolderSearch, Globe, LoaderCircle, Newspaper, Package, Server, TriangleAlert, X,
 } from "lucide-vue-next";
 import type { Component } from "vue";
 import BaseButton from "../common/BaseButton.vue";
@@ -24,9 +24,10 @@ const emit = defineEmits<{ close: [] }>();
 const sites = useSitesStore();
 const services = useServicesStore();
 
-type Kind = "laravel" | "vue" | "static" | "existing";
+type Kind = "laravel" | "wordpress" | "vue" | "static" | "existing";
 const KINDS: { id: Kind; label: string; text: string; icon: Component }[] = [
   { id: "laravel", label: "Laravel", text: "A PHP project served from its public/ folder.", icon: FileCode },
+  { id: "wordpress", label: "WordPress", text: "Downloads WordPress and sets up its database. You finish the install in the browser.", icon: Newspaper },
   { id: "vue", label: "Vue", text: "A Vue/Vite project: proxy its dev server or serve its built dist/.", icon: Package },
   { id: "static", label: "Static", text: "A plain folder of HTML, CSS and JavaScript.", icon: Globe },
   { id: "existing", label: "Existing project", text: "Pick a folder and let ServerApp suggest how to serve it.", icon: FolderSearch },
@@ -92,7 +93,7 @@ watch(
   },
 );
 
-const scaffoldable = computed(() => form.kind === "laravel" || form.kind === "vue");
+const scaffoldable = computed(() => form.kind === "laravel" || form.kind === "vue" || form.kind === "wordpress");
 /** True when ServerApp will run Composer / npm to create the project. */
 const creating = computed(() => scaffoldable.value && form.mode === "new");
 const slug = computed(() => slugify(form.name));
@@ -105,12 +106,16 @@ const folderPath = computed(() => (creating.value ? target.value : form.folder.t
 /** The site type that will actually be registered. */
 const siteType = computed<NewSite["type"]>(() => {
   if (form.kind === "laravel") return "laravel";
+  if (form.kind === "wordpress") return "php";
   if (form.kind === "static") return "static";
   // A freshly created Vue project has no dist/ yet, so it is served through its dev server.
   if (form.kind === "vue") return creating.value || form.vueMode === "dev" ? "proxy" : "spa";
   return form.confirmed;
 });
 const isProxy = computed(() => siteType.value === "proxy");
+/** Laravel and PHP/WordPress sites always run PHP, so they get a version picker. */
+const needsPhp = computed(() => siteType.value === "laravel" || siteType.value === "php");
+const appName = computed(() => (form.kind === "wordpress" ? "WordPress" : siteType.value === "php" ? "This site" : "Laravel"));
 
 async function runDetect() {
   detection.value = undefined;
@@ -193,9 +198,14 @@ const runtimeNotes = computed(() => {
   else if (web.value.status !== "running") notes.push(`${webName.value} is not running. Start it on the Services page for the site to load.`);
   if (creating.value && form.kind === "laravel" && !phpChoice.value)
     notes.push("No PHP version is installed. Creating a Laravel project needs one. Install it on the Services page first.");
-  if (siteType.value === "laravel") {
-    if (!phpChoice.value) notes.push("PHP is not installed. Laravel needs it.");
-    else if (phpChoice.value.status !== "running") notes.push(`${phpLabel(phpChoice.value.name)} is not running. Laravel needs it.`);
+  if (creating.value && form.kind === "wordpress") {
+    const db = services.byId("mariadb");
+    if (!db || db.status === "not_installed") notes.push("MariaDB is not installed. WordPress needs a database. Install it on the Services page first.");
+    else if (db.status !== "running") notes.push("MariaDB is not running. Start it on the Services page before pressing Create, or the database cannot be made.");
+  }
+  if (needsPhp.value) {
+    if (!phpChoice.value) notes.push(`PHP is not installed. ${appName.value} needs it.`);
+    else if (phpChoice.value.status !== "running") notes.push(`${phpLabel(phpChoice.value.name)} is not running. ${appName.value} needs it.`);
   }
   return notes;
 });
@@ -213,7 +223,7 @@ const payload = computed<NewSite>(() => ({
   type: siteType.value,
   rootPath: folderPath.value,
   port: isProxy.value ? portNumber.value : undefined,
-  php: siteType.value === "laravel" ? phpChoice.value?.id : undefined,
+  php: needsPhp.value ? phpChoice.value?.id : undefined,
 }));
 
 /** Output lines from Composer / npm, newest last. Capped so a chatty install cannot grow without bound. */
@@ -247,7 +257,7 @@ async function create() {
   stages.value = [];
   let scaffolding = false;
   try {
-    if (creating.value && (form.kind === "laravel" || form.kind === "vue")) {
+    if (creating.value && (form.kind === "laravel" || form.kind === "vue" || form.kind === "wordpress")) {
       scaffolding = true;
       await repositories.sites.scaffold(form.kind, target.value, phpChoice.value?.id, (p) =>
         p.kind === "stage" ? push(p.label) : addLine(p.text),
@@ -382,7 +392,7 @@ function close() {
           </label>
 
           <div v-if="scaffoldable" class="flex flex-col gap-2 text-[13px]" role="radiogroup" aria-label="Create or use existing">
-            <label class="flex items-center gap-2"><input v-model="form.mode" type="radio" value="new" /> Create a new {{ form.kind === "laravel" ? "Laravel" : "Vue" }} project for me</label>
+            <label class="flex items-center gap-2"><input v-model="form.mode" type="radio" value="new" /> Create a new {{ form.kind === "laravel" ? "Laravel" : form.kind === "wordpress" ? "WordPress" : "Vue" }} {{ form.kind === "wordpress" ? "site" : "project" }} for me</label>
             <label class="flex items-center gap-2"><input v-model="form.mode" type="radio" value="existing" /> Use a folder I already have</label>
           </div>
 
@@ -410,6 +420,7 @@ function close() {
             </span>
             <span v-else class="text-xs text-text-secondary">The project gets its own folder named after the project.</span>
             <span v-if="form.kind === 'vue'" class="text-xs text-text-secondary">Needs Node.js. The new project is served through its dev server (<code class="font-mono">npm run dev</code>).</span>
+            <span v-else-if="form.kind === 'wordpress'" class="text-xs text-text-secondary">Needs MariaDB running (it gets its own database) and PHP. WordPress is downloaded from wordpress.org and checked against its published checksum.</span>
             <span v-else class="text-xs text-text-secondary">Needs PHP installed. Composer is downloaded automatically the first time.</span>
           </div>
 
@@ -429,6 +440,7 @@ function close() {
             <span class="font-medium">Serve it as</span>
             <select v-model="form.confirmed" class="field w-48">
               <option value="laravel">Laravel</option>
+              <option value="php">PHP / WordPress</option>
               <option value="static">Static</option>
               <option value="spa">SPA build</option>
               <option value="proxy">Dev server</option>
@@ -444,7 +456,7 @@ function close() {
         <dl class="mt-3 grid grid-cols-[8rem_1fr] gap-y-3 text-[13px]">
           <dt class="text-text-secondary">Web server</dt>
           <dd>{{ webName }} ({{ web?.status === "running" ? "running" : web?.status === "not_installed" ? "not installed" : "stopped" }})</dd>
-          <template v-if="siteType === 'laravel'">
+          <template v-if="needsPhp">
             <dt class="text-text-secondary"><label for="wiz-php">PHP version</label></dt>
             <dd>
               <select v-if="phpOptions.length" id="wiz-php" class="field w-56" :value="phpChoice?.id" @change="form.php = ($event.target as HTMLSelectElement).value">
@@ -486,13 +498,14 @@ function close() {
             <dt class="text-text-secondary">Folder</dt><dd class="font-mono text-xs break-all">{{ folderPath }}</dd>
             <dt class="text-text-secondary">Web root</dt><dd class="font-mono text-xs break-all">{{ webRoot(siteType, folderPath) }}</dd>
           </template>
-          <template v-if="siteType === 'laravel' && phpChoice"><dt class="text-text-secondary">PHP</dt><dd>{{ phpLabel(phpChoice.name) }}</dd></template>
+          <template v-if="needsPhp && phpChoice"><dt class="text-text-secondary">PHP</dt><dd>{{ phpLabel(phpChoice.name) }}</dd></template>
           <template v-if="isProxy"><dt class="text-text-secondary">Dev server</dt><dd>127.0.0.1:{{ form.port }}</dd></template>
           <dt class="text-text-secondary">HTTPS</dt><dd>{{ form.trust ? "On, certificate will be trusted" : "On, certificate not trusted (browser warning)" }}</dd>
         </dl>
         <p class="mt-4 text-xs font-medium">When you press Create:</p>
         <ul class="mt-1 list-disc pl-5 text-xs text-text-secondary">
           <li v-if="creating && form.kind === 'laravel'">Composer (and a certificate bundle) are downloaded if missing, then a new Laravel project is created in the folder above. This needs internet and can take a few minutes.</li>
+          <li v-if="creating && form.kind === 'wordpress'">WordPress is downloaded, a database named after the folder is created in MariaDB (user root, no password), and <code class="font-mono">wp-config.php</code> is filled in. After that, open the site to choose the site title and your admin login. This needs internet.</li>
           <li v-if="creating && form.kind === 'vue'">A new Vue project is created with <code class="font-mono">npm create vite</code> and its packages are installed. This needs internet and can take a few minutes.</li>
           <li>The site is saved and its {{ webName }} route is written{{ web?.status === "running" ? " and reloaded" : "" }}.</li>
           <li>The hosts file is edited. Windows asks for administrator permission.</li>

@@ -77,7 +77,7 @@ export type RawInstallEvent =
   | { event: "done" };
 export interface RawSite {
   domain: string;
-  kind: "laravel" | "static" | "spa" | "proxy";
+  kind: "laravel" | "static" | "spa" | "proxy" | "php";
   path: string;
   port: number | null;
   php?: string | null;
@@ -160,7 +160,7 @@ export const commands = {
   deleteBackup: (file: string) => invoke<void>("delete_backup", { file }),
   setCloseToTray: (enabled: boolean) => invoke<void>("set_close_to_tray", { enabled }),
   getPaths: () => invoke<RawPaths>("get_paths"),
-  createProject: (kind: "laravel" | "vue", target: string, php: string | null, onEvent: (e: RawScaffoldEvent) => void) => {
+  createProject: (kind: "laravel" | "vue" | "wordpress", target: string, php: string | null, onEvent: (e: RawScaffoldEvent) => void) => {
     const channel = new Channel<RawScaffoldEvent>();
     channel.onmessage = onEvent;
     return invoke<void>("create_project", { kind, target, php, onEvent: channel });
@@ -172,7 +172,7 @@ export const commands = {
   detectProject: (path: string) => invoke<RawDetection>("detect_project", { path }),
   trustHttps: () => invoke<void>("trust_https"),
   openTerminal: (domain: string) => invoke<void>("open_terminal", { domain }),
-  siteLog: (domain: string, source: "access" | "laravel") =>
+  siteLog: (domain: string, source: "access" | "laravel" | "wordpress") =>
     invoke<{ text: string; path: string | null }>("site_log", { domain, source }),
   terminalOpen: (
     domain: string | null, cols: number, rows: number,

@@ -51,7 +51,7 @@ export function useIssues() {
         id: `php-needed-${id}`,
         severity: "warning",
         title: `${label} is ${php.status === "not_installed" ? "not installed" : "not running"}`,
-        detail: `${count} Laravel site${count === 1 ? "" : "s"} can't load until ${label} is running.`,
+        detail: `${count} PHP site${count === 1 ? "" : "s"} can't load until ${label} is running.`,
         actions: canStart
           ? [{ label: `Start ${label}`, run: () => void servicesStore.start(id) }]
           : [{ label: `Install ${label}`, run: () => servicesStore.requestInstall(id) }],

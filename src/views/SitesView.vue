@@ -21,7 +21,7 @@ import type { SiteStatus, SiteSummary, SiteType } from "../types/site";
 import { devCommandLine } from "../utils/devServer";
 import { SITE_TYPE_LABELS } from "../utils/siteLabels";
 
-const TYPE_OPTIONS = ["laravel", "static", "spa", "proxy"] as const;
+const TYPE_OPTIONS = ["laravel", "php", "static", "spa", "proxy"] as const;
 const store = useSitesStore();
 const services = useServicesStore();
 

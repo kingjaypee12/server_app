@@ -482,8 +482,8 @@ impl DiagnosticTools {
             return failed("site_log", String::new(), "missing the domain argument".into());
         };
         let source = arg(call, "source").unwrap_or_else(|| "access".to_string());
-        if source != "access" && source != "laravel" {
-            return failed("site_log", domain, "source must be 'access' or 'laravel'".into());
+        if !matches!(source.as_str(), "access" | "laravel" | "wordpress") {
+            return failed("site_log", domain, "source must be 'access', 'laravel' or 'wordpress'".into());
         }
         let filter = arg(call, "filter");
         let lines = arg_number(call, "lines").map_or(DEFAULT_TAIL_LINES, |n| n as usize);
@@ -492,6 +492,7 @@ impl DiagnosticTools {
                 let text = match file {
                     Some(_) => condense_log(&raw, filter.as_deref(), lines),
                     None if source == "laravel" => "This site has no Laravel log (it is not a Laravel site, or storage/logs has no .log file).".to_string(),
+                    None if source == "wordpress" => "This site has no WordPress debug log (it is not a WordPress site, or wp-content/debug.log does not exist: nothing has been logged, or WP_DEBUG_LOG is off in wp-config.php).".to_string(),
                     None => "No access log for this site yet.".to_string(),
                 };
                 let summary = text.lines().next().unwrap_or_default().to_string();
@@ -583,10 +584,14 @@ impl DiagnosticTools {
             let docroot = site.docroot();
             out.push(Check::new("site folder", docroot.is_dir(), format!("{}", docroot.display())));
         }
-        if site.kind == SiteKind::Laravel {
+        if site.kind == SiteKind::Laravel || site.kind == SiteKind::Php {
             let project = Path::new(&site.path);
-            out.push(Check::new("composer packages", project.join("vendor").join("autoload.php").is_file(), "vendor/autoload.php (run composer install if missing)".into()));
-            out.push(Check::new(".env file", project.join(".env").is_file(), format!("{}", project.join(".env").display())));
+            if site.kind == SiteKind::Laravel {
+                out.push(Check::new("composer packages", project.join("vendor").join("autoload.php").is_file(), "vendor/autoload.php (run composer install if missing)".into()));
+                out.push(Check::new(".env file", project.join(".env").is_file(), format!("{}", project.join(".env").display())));
+            } else if project.join("wp-includes").is_dir() {
+                out.push(Check::new("wp-config.php", project.join("wp-config.php").is_file(), format!("{} (holds the database name and login)", project.join("wp-config.php").display())));
+            }
             let php = site.php.clone().unwrap_or_else(|| "php".to_string());
             match self.service(&php) {
                 Some(s) => out.push(Check::new(&format!("PHP service {php}"), s.running, if s.running { "running".into() } else { "not running: start it from the Services page".into() })),
@@ -804,7 +809,7 @@ impl Toolset for DiagnosticTools {
                 json!({ "id": { "type": "string", "description": "Service id from list_services, e.g. caddy, php, mariadb, nginx" }, "filter": filter, "lines": lines }),
                 &["id"]
             ),
-            tool("list_sites", "List the local sites: domain, kind (laravel, static, spa, proxy), folder, PHP version and port.", json!({}), &[]),
+            tool("list_sites", "List the local sites: domain, kind (laravel, php, static, spa, proxy), folder, PHP version and port.", json!({}), &[]),
             tool(
                 "check_site",
                 "Run every health check on one site (folder, hosts entry, web server, PHP, ports, a real request to its home page) and report which pass or fail. Use this first for any site problem.",
@@ -813,8 +818,8 @@ impl Toolset for DiagnosticTools {
             ),
             tool(
                 "site_log",
-                "Read a site's log. source 'access' is what the web server served; 'laravel' is the app's own error log. Duplicates are folded.",
-                json!({ "domain": { "type": "string", "description": "Site domain" }, "source": { "type": "string", "description": "access or laravel (default access)" }, "filter": filter, "lines": lines }),
+                "Read a site's log. source 'access' is what the web server served; 'laravel' is a Laravel app's own log; 'wordpress' is a WordPress site's wp-content/debug.log. Duplicates are folded.",
+                json!({ "domain": { "type": "string", "description": "Site domain" }, "source": { "type": "string", "description": "access, laravel or wordpress (default access)" }, "filter": filter, "lines": lines }),
                 &["domain"]
             ),
             tool(

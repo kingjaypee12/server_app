@@ -1,5 +1,5 @@
-/** Mirrors the Rust `SiteKind` (laravel | static | spa | proxy), plus `unknown` for safety. */
-export type SiteType = "laravel" | "static" | "spa" | "proxy" | "unknown";
+/** Mirrors the Rust `SiteKind` (laravel | static | spa | proxy | php), plus `unknown` for safety. */
+export type SiteType = "laravel" | "static" | "spa" | "proxy" | "php" | "unknown";
 
 export type SiteStatus =
   | "configured"
@@ -20,7 +20,7 @@ export interface SiteSummary {
   status: SiteStatus;
   phpVersion?: string;
   httpsEnabled: boolean;
-  /** PHP service id this site uses (Laravel only); undefined means the default version. */
+  /** PHP service id this site uses (Laravel and PHP sites); undefined means the default version. */
   phpId?: string;
   /** Dev-server port for `proxy` sites. */
   port?: number;

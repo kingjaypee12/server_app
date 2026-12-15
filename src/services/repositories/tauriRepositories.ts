@@ -20,7 +20,7 @@ const DESCRIPTIONS: Record<string, string> = {
 };
 
 function siteType(kind: RawSite["kind"]): SiteType {
-  return kind === "laravel" || kind === "static" || kind === "spa" || kind === "proxy"
+  return kind === "laravel" || kind === "static" || kind === "spa" || kind === "proxy" || kind === "php"
     ? kind
     : "unknown";
 }
@@ -97,7 +97,7 @@ export const tauriRepositories: Repositories = {
         status: "configured",
         httpsEnabled: true, // every .test site is served over Caddy's local HTTPS
         port: s.port ?? undefined,
-        phpId: s.kind === "laravel" || s.kind === "static" ? (s.php ?? undefined) : undefined,
+        phpId: s.kind === "laravel" || s.kind === "static" || s.kind === "php" ? (s.php ?? undefined) : undefined,
         devCommand: s.dev_command ?? undefined,
       }));
     },

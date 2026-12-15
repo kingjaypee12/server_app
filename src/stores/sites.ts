@@ -39,8 +39,8 @@ export const useSitesStore = defineStore("sites", () => {
       const webName = web?.name ?? "Web server";
       // Each Laravel site can use its own PHP version; the default one otherwise.
       const php = servicesStore.byId(site.phpId ?? DEFAULT_PHP);
-      // Laravel always needs PHP; a static site only does when it has picked a version.
-      const usesPhp = site.type === "laravel" || (site.type === "static" && !!site.phpId);
+      // Laravel and PHP sites always need PHP; a static site only does when it has picked a version.
+      const usesPhp = site.type === "laravel" || site.type === "php" || (site.type === "static" && !!site.phpId);
       const phpLabel = php ? php.name.replace(/ \(FastCGI\)$/, "") : "PHP";
       const base: SiteSummary = {
         ...site,
@@ -145,7 +145,7 @@ export const useSitesStore = defineStore("sites", () => {
   }
 
   /**
-   * Switch a Laravel or static site to another PHP version. Reloads Caddy; Windows asks for nothing.
+   * Switch a Laravel, PHP or static site to another PHP version. Reloads Caddy; Windows asks for nothing.
    * For Laravel the default version is stored as "unset"; a static site keeps it explicit, and "" turns PHP off.
    */
   async function setPhp(site: SiteSummary, php: string): Promise<boolean> {

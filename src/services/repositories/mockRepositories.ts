@@ -128,6 +128,16 @@ export const mockRepositories: Repositories = {
       return sites.map((s) => ({ ...s }));
     },
     async scaffold(kind, target, _php, onProgress) {
+      if (kind === "wordpress") {
+        onProgress({ kind: "stage", label: "Downloading WordPress" });
+        await wait(600);
+        onProgress({ kind: "stage", label: "Creating the database and wp-config.php" });
+        await wait(400);
+        const db = "wp_" + target.split(/[\\/]/).pop()!.toLowerCase().replace(/[^a-z0-9]/g, "_");
+        onProgress({ kind: "line", text: `Database "${db}" created (user root, no password).` });
+        onProgress({ kind: "line", text: "Open the site in your browser to finish the WordPress install (site title and admin account)." });
+        return;
+      }
       onProgress({ kind: "stage", label: kind === "laravel" ? "Downloading Composer" : "Creating the Vue project" });
       await wait(600);
       onProgress({ kind: "stage", label: kind === "laravel" ? "Creating the Laravel project with Composer" : "Installing npm packages" });
@@ -184,7 +194,9 @@ export const mockRepositories: Repositories = {
       return {
         path: `${ROOT}/logs/sites/${domain}.log`,
         text:
-          source === "laravel"
+          source === "wordpress"
+            ? `[${now}] PHP Warning:  Undefined array key "title" in wp-content/themes/twentytwentyfive/functions.php on line 12\n`
+            : source === "laravel"
             ? `[${now}] local.ERROR: Undefined variable $user {"exception":"[object] (ErrorException)"}\n[${now}] local.INFO: Order 1042 created\n`
             : `${now}\tinfo\thttp.log.access.log0\thandled request\t{"method":"GET","uri":"/","status":200}\n${now}\tinfo\thttp.log.access.log0\thandled request\t{"method":"GET","uri":"/api/user","status":404}\n`,
       };

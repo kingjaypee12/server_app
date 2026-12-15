@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Bot, Database, Globe, History, LayoutDashboard, Network, ScrollText, Server, Settings, SquareTerminal } from "lucide-vue-next";
+import { Bot, Database, Globe, LayoutDashboard, Network, ScrollText, Server, Settings, SquareTerminal } from "lucide-vue-next";
 
 // Order from the spec: Overview, Services, Sites, Databases, Logs. Settings sits at the bottom.
 const primary = [
@@ -42,13 +42,6 @@ const primary = [
     </nav>
 
     <div class="flex flex-col gap-0.5 border-t border-border-subtle px-2 py-2">
-      <RouterLink to="/legacy" title="Classic view" class="nav-item" active-class="nav-item-active">
-        <History :size="18" aria-hidden="true" />
-        <span class="max-lg:sr-only">Classic view</span>
-        <span class="ml-auto rounded bg-surface-muted px-1.5 py-0.5 text-[10px] text-text-muted max-lg:hidden">
-          temporary
-        </span>
-      </RouterLink>
       <RouterLink to="/settings" title="Settings" class="nav-item" active-class="nav-item-active">
         <Settings :size="18" aria-hidden="true" />
         <span class="max-lg:sr-only">Settings</span>
