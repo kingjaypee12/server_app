@@ -138,6 +138,15 @@ export const commands = {
   createDatabase: (name: string) => invoke<void>("create_database", { name }),
   listPgDatabases: () => invoke<string[]>("list_pg_databases"),
   createPgDatabase: (name: string) => invoke<void>("create_pg_database", { name }),
+  teamChat: (provider: string, model: string, messages: { role: string; content: string }[]) =>
+    invoke<string>("team_chat", { provider, model, messages }),
+  teamKeyIsSet: () => invoke<boolean>("team_key_is_set"),
+  teamSetKey: (key: string) => invoke<void>("team_set_key", { key }),
+  teamListDir: (root: string, path: string) => invoke<string>("team_list_dir", { root, path }),
+  teamReadFile: (root: string, path: string) => invoke<string>("team_read_file", { root, path }),
+  teamWriteFile: (root: string, path: string, content: string) => invoke<string>("team_write_file", { root, path, content }),
+  teamRunCmd: (root: string, command: string) => invoke<string>("team_run_cmd", { root, command }),
+  teamHttpProbe: (url: string, method: string) => invoke<string>("team_http_probe", { url, method }),
   listAiModels: () => invoke<RawAiModel[]>("list_ai_models"),
   pullAiModel: (name: string, onProgress: (p: RawPullProgress) => void) => {
     const channel = new Channel<RawPullProgress>();

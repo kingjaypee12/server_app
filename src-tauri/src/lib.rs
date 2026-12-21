@@ -12,6 +12,7 @@ mod scaffold;
 mod services;
 mod storage;
 mod sites;
+mod team;
 mod terminal;
 mod tls;
 mod webserver;
@@ -42,6 +43,50 @@ struct AppState {
     close_to_tray: AtomicBool,
     /// True while a storage folder is being moved: services must not start meanwhile.
     moving: AtomicBool,
+}
+
+// ---- Agents page: model calls and sandboxed tools (the loop and approvals live in the webview) ----
+
+#[tauri::command]
+async fn team_chat(provider: String, model: String, messages: Vec<serde_json::Value>, state: tauri::State<'_, AppState>) -> Result<String, team::TeamError> {
+    let paths = state.paths.clone();
+    team::chat(&paths, &provider, &model, &messages).await
+}
+
+#[tauri::command]
+fn team_key_is_set(state: tauri::State<AppState>) -> bool {
+    team::key_is_set(&state.paths)
+}
+
+#[tauri::command]
+fn team_set_key(key: String, state: tauri::State<AppState>) -> Result<(), team::TeamError> {
+    team::set_key(&state.paths, &key)
+}
+
+#[tauri::command]
+fn team_list_dir(root: String, path: String) -> Result<String, team::TeamError> {
+    team::list_dir(&root, &path)
+}
+
+#[tauri::command]
+fn team_read_file(root: String, path: String) -> Result<String, team::TeamError> {
+    team::read_file(&root, &path)
+}
+
+#[tauri::command]
+fn team_write_file(root: String, path: String, content: String) -> Result<String, team::TeamError> {
+    team::write_file(&root, &path, &content)
+}
+
+#[tauri::command]
+async fn team_run_cmd(root: String, command: String) -> Result<String, team::TeamError> {
+    team::run_cmd(&root, &command).await
+}
+
+#[tauri::command]
+async fn team_http_probe(url: String, method: String, state: tauri::State<'_, AppState>) -> Result<String, team::TeamError> {
+    let paths = state.paths.clone();
+    team::http_probe(&paths, &url, &method).await
 }
 
 /// Command: the UI tells us whether closing the window should hide it instead of quitting.
@@ -801,7 +846,15 @@ pub fn run() {
             terminal_open,
             terminal_write,
             terminal_resize,
-            terminal_close
+            terminal_close,
+            team_chat,
+            team_key_is_set,
+            team_set_key,
+            team_list_dir,
+            team_read_file,
+            team_write_file,
+            team_run_cmd,
+            team_http_probe
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

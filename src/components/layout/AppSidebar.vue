@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Bot, Database, Globe, LayoutDashboard, Network, ScrollText, Server, Settings, SquareTerminal } from "lucide-vue-next";
+import { Bot, Database, Globe, LayoutDashboard, Network, ScrollText, Server, Settings, SquareTerminal, Users } from "lucide-vue-next";
 
 // Order from the spec: Overview, Services, Sites, Databases, Logs. Settings sits at the bottom.
 const primary = [
@@ -9,6 +9,7 @@ const primary = [
   { to: "/web-server", label: "Web Server", icon: Network },
   { to: "/databases", label: "Databases", icon: Database },
   { to: "/ai", label: "AI Models", icon: Bot },
+  { to: "/agents", label: "Agents", icon: Users },
   { to: "/terminal", label: "Terminal", icon: SquareTerminal },
   { to: "/logs", label: "Logs", icon: ScrollText },
 ];

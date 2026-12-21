@@ -57,6 +57,12 @@ const router = createRouter({
       meta: { title: "AI Models", subtitle: "Run language models locally with Ollama" },
     },
     {
+      path: "/agents",
+      name: "agents",
+      component: () => import("../views/AgentsView.vue"),
+      meta: { title: "Agents", subtitle: "A team of AI agents for front end, back end, DevOps, testing and security" },
+    },
+    {
       path: "/terminal",
       name: "terminal",
       component: () => import("../views/TerminalView.vue"),
