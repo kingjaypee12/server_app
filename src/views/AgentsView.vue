@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { Check, FastForward, FolderOpen, LayoutGrid, LoaderCircle, MessageCircle, Map as MapIcon, Pencil, Play, Plus, Square, Trash2, X } from "lucide-vue-next";
 import AgentChat from "../components/agents/AgentChat.vue";
+import TownHall from "../components/agents/TownHall.vue";
 import AgentAvatar from "../components/agents/AgentAvatar.vue";
 import AgentEditor from "../components/agents/AgentEditor.vue";
 import AgentTown from "../components/agents/AgentTown.vue";
@@ -187,6 +188,7 @@ const inputClass = "h-8 rounded-control border border-border-strong bg-app-bg px
             <button type="button" class="flex items-center gap-1.5 rounded-control px-2.5 py-1 text-xs" :class="layout === 'town' ? 'bg-accent-lime-soft text-accent-lime' : 'text-text-secondary hover:text-text-primary'" :aria-pressed="layout === 'town'" @click="setLayout('town')"><MapIcon :size="12" aria-hidden="true" /> Town</button>
             <button type="button" class="flex items-center gap-1.5 rounded-control px-2.5 py-1 text-xs" :class="layout === 'cards' ? 'bg-accent-lime-soft text-accent-lime' : 'text-text-secondary hover:text-text-primary'" :aria-pressed="layout === 'cards'" @click="setLayout('cards')"><LayoutGrid :size="12" aria-hidden="true" /> Cards</button>
           </div>
+          <BaseButton v-if="layout === 'cards'" @click="team.meetingOpen = true">Town hall meeting</BaseButton>
           <BaseButton variant="primary" @click="openEditor()"><Plus :size="13" aria-hidden="true" /> New agent</BaseButton>
         </header>
         <AgentTown v-if="layout === 'town'" :agents="[...team.agents, ...team.helpers]" :notes="team.notes" :chatting="chattingWith" :visit="team.visit" @talk="chattingWith = $event.id" />
@@ -235,6 +237,7 @@ const inputClass = "h-8 rounded-control border border-border-strong bg-app-bg px
   </PageContainer>
 
   <AgentChat v-if="chatAgent" :agent="chatAgent" @close="chattingWith = undefined" @edit="openEditor(chatAgent)" />
+  <TownHall v-if="team.meetingOpen" />
   <AgentEditor :open="editorOpen" :agent="editing" :error="editorError" @save="saveEditor" @remove="confirmRemove = $event" @close="editorOpen = false" />
   <ConfirmDialog
     :open="confirmRemove !== undefined"

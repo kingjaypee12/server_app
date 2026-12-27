@@ -64,6 +64,15 @@ const LOCAL: ModelRef = { provider: "ollama", model: "qwen2.5-coder:7b" };
 const CLOUD: ModelRef = { provider: "openrouter", model: "openrouter/free" };
 const FILE_TOOLS: Tool[] = ["list_dir", "read_file", "write_file", "run_cmd", "serverapp"];
 
+/** A built-in agent's job title once you have given it a name of your own; otherwise empty. */
+export function positionOf(a: AgentDef): string {
+  const position = DEFAULT_AGENTS.find((d) => d.id === a.id)?.label;
+  return position && position !== a.label ? position : "";
+}
+/** How an agent is told who it is. */
+const identity = (a: AgentDef) => (positionOf(a) ? `Your name is ${a.label}. You are the ${positionOf(a)} agent.` : `You are the ${a.label} agent.`);
+const NAME_OK = /^[\p{L}\p{N} .'_-]{1,30}$/u;
+
 export const DEFAULT_AGENTS: AgentDef[] = [
   { id: "lead", prompt: DEFAULT_PROMPTS.lead, label: "Lead", role: "Project lead. Breaks a request into steps and assigns each to the right specialist.", primary: LOCAL, fallback: CLOUD, tools: ["list_dir", "read_file", "serverapp"] },
   { id: "frontend", prompt: DEFAULT_PROMPTS.frontend, label: "Frontend", role: "Front-end developer: HTML, CSS, JavaScript/TypeScript, Vue/React, accessibility, responsive UI.", primary: LOCAL, fallback: CLOUD, tools: FILE_TOOLS },
@@ -188,7 +197,7 @@ function load(): { agents: AgentDef[]; root: string; autoWrites: boolean; autoAp
         !!m && (m.provider === "ollama" || m.provider === "openrouter") && /^[A-Za-z0-9._:/-]{1,128}$/.test(m.model ?? "");
       // Earlier versions defaulted OpenRouter to paid models; move those saved defaults to the free router.
       const fix = (m: ModelRef): ModelRef => (m.provider === "openrouter" && OLD_DEFAULTS.includes(m.model) ? { ...m, model: "openrouter/free" } : m);
-      return { ...d, prompt: typeof s?.prompt === "string" && s.prompt.trim() && !(d.id === "lead" && s.prompt.includes("never more than 6")) ? s.prompt : d.prompt, primary: ok(s?.primary) ? fix(s.primary) : d.primary, fallback: ok(s?.fallback) ? fix(s.fallback) : d.fallback };
+      return { ...d, label: typeof s?.name === "string" && NAME_OK.test(s.name) ? s.name : d.label, prompt: typeof s?.prompt === "string" && s.prompt.trim() && !(d.id === "lead" && s.prompt.includes("never more than 6")) ? s.prompt : d.prompt, primary: ok(s?.primary) ? fix(s.primary) : d.primary, fallback: ok(s?.fallback) ? fix(s.fallback) : d.fallback };
     });
     const okTool = (t: unknown): t is Tool => ALL_TOOLS.some((x) => x.id === t);
     const okModel = (m: ModelRef | undefined): m is ModelRef =>
@@ -254,7 +263,7 @@ export const useTeamStore = defineStore("team", () => {
     [agents, root, autoWrites, autoApp, talkModel, maxStepRounds, maxTaskRounds],
     () => {
       try {
-        const models = Object.fromEntries(agents.value.map((a) => [a.id, { primary: a.primary, fallback: a.fallback, prompt: a.prompt }]));
+        const models = Object.fromEntries(agents.value.map((a) => [a.id, { name: a.label, primary: a.primary, fallback: a.fallback, prompt: a.prompt }]));
         const custom = agents.value.filter((a) => a.custom);
         localStorage.setItem(KEY, JSON.stringify({ models, custom, root: root.value, autoWrites: autoWrites.value, autoApp: autoApp.value, talkModel: talkModel.value, stepRounds: maxStepRounds.value, taskRounds: maxTaskRounds.value }));
       } catch {
@@ -310,11 +319,22 @@ export const useTeamStore = defineStore("team", () => {
     if (!draft.prompt.trim()) return "The prompt cannot be empty.";
     if (!modelOk(draft.primary) || !modelOk(draft.fallback)) return "Model names may use letters, numbers and . _ : / - only.";
     const existing = agents.value.find((a) => a.id === draft.id);
+    const name = draft.label.trim();
+    if (!existing?.custom && existing && !NAME_OK.test(name)) return "A name may use up to 30 letters, numbers, spaces and . ' _ -";
+    const taken = agents.value.some((a) => a.id !== draft.id && [a.id, a.label, DEFAULT_AGENTS.find((d) => d.id === a.id)?.label ?? ""].some((n) => n.toLowerCase() === name.toLowerCase()));
+    // notes and the town follow agents by name, so a name cannot change under running work
+    if (existing && existing.label !== name) {
+      if (running.value || speaking.value || Object.keys(asides.value).length) return "Wait until the team has finished before renaming.";
+      if (taken) return "Another agent already has that name.";
+      const rest = { ...notes.value };
+      delete rest[existing.label];
+      notes.value = rest;
+    }
     const clean = { ...draft, label: draft.label.trim(), role: draft.role.trim(), prompt: draft.prompt.trim(), primary: { ...draft.primary, model: draft.primary.model.trim() }, fallback: { ...draft.fallback, model: draft.fallback.model.trim() }, tools: [...draft.tools] };
     if (existing) {
-      // Built-in positions keep their name, role and tools; only the prompt and models change.
+      // Built-in positions keep their role and tools; the name, prompt and models can change.
       if (existing.custom) Object.assign(existing, clean, { custom: true });
-      else Object.assign(existing, { prompt: clean.prompt, primary: clean.primary, fallback: clean.fallback });
+      else Object.assign(existing, { label: clean.label, prompt: clean.prompt, primary: clean.primary, fallback: clean.fallback });
       return undefined;
     }
     if (agents.value.length >= 20) return "That is the maximum number of agents.";
@@ -364,6 +384,10 @@ export const useTeamStore = defineStore("team", () => {
     }
     throw new Error(errors.join(" | "));
   }
+
+  const leadName = () => agents.value.find((a) => a.id === "lead")!.label;
+  /** A meeting the Lead agreed to in chat; it starts once the Lead has finished answering. */
+  let calledMeeting = "";
 
   async function runTool(agent: AgentDef, act: Record<string, unknown>): Promise<string> {
     const kind = String(act.action);
@@ -572,7 +596,7 @@ export const useTeamStore = defineStore("team", () => {
     const canDelegate = canTeam && !isLead;
     const others = agents.value.filter((a) => a.id !== "lead").map((a) => a.id);
     const system =
-      `You are the ${agent.label} agent.\n${agent.prompt.trim()}\n\n${APP_CONTEXT}\n` +
+      `${identity(agent)}\n${agent.prompt.trim()}\n\n${APP_CONTEXT}\n` +
       `Project folder: ${root.value || "none yet"}.\n` +
       "Read and change files only inside the project folder. Reply with EXACTLY ONE JSON object per turn, no prose.\nAvailable actions:\n" +
       agent.tools.map((t) => TOOL_HELP[t]).join("\n") +
@@ -583,7 +607,7 @@ export const useTeamStore = defineStore("team", () => {
         ? `delegate starts a helper that does that job and reports back. It knows only what you write in "task". "to" may be one of: ${others.join(", ")}. Use it for a separate lookup or side job, at most ${MAX_HELPERS} times.\n`
         : "") +
       (canTeam
-        ? `You have teammates: ${agents.value.filter((a) => a.id !== agent.id).map((a) => a.id).join(", ")}. Talk to them like a team:\n` +
+        ? `You have teammates: ${agents.value.filter((a) => a.id !== agent.id).map((a) => (positionOf(a) ? `${a.id} (${a.label})` : a.id)).join(", ")}. Talk to them like a team:\n` +
           '{"action":"ask_teammate","to":"backend","question":"..."}  (a quick question only, when they know something you need)\n' +
           (isLead
             ? '{"action":"assign","to":"frontend","task":"the whole job, with every detail needed"}  (they do the work and report back)\n' +
@@ -597,6 +621,7 @@ export const useTeamStore = defineStore("team", () => {
       "Do not guess file names: list a folder before reading a path you have not seen. Work in small steps, " +
       "and finish as soon as the task is done." +
       (isLead ? " When the user names a project or folder, find it with list_folder yourself instead of asking for the full path, then open_project it before reading its files." : "") +
+      (isLead && chat ? '\n{"action":"call_meeting","topic":"..."}  (when the user wants the whole team to meet or discuss something together)' : "") +
       (chat && memory.length ? `\nRecent work by the team, oldest first:\n${recall(8)}` : "") +
       (chat ? '\nYou are talking with the user face to face. Answer in the "summary" of a finish action, in plain friendly language. Use other actions only when you need them to answer or the user asks you to do something.' : "");
     const msgs: Msg[] = prior ?? [
@@ -630,6 +655,9 @@ export const useTeamStore = defineStore("team", () => {
       } else if (act.action === "finish") {
         const summary = typeof act.summary === "object" && act.summary ? readable(act.summary) : String(act.summary ?? "");
         return { outcome: { done: true, summary }, msgs };
+      } else if (isLead && chat && act.action === "call_meeting") {
+        calledMeeting = String(act.topic ?? "").trim() || task;
+        return { outcome: { done: true, summary: "Everyone to the town hall. The meeting is starting." }, msgs };
       } else if (canTeam && (act.action === "ask_teammate" || (isLead ? act.action === "assign" || act.action === "delegate" || act.action === "send_back" : act.action === "send_back"))) {
         const counted = act.action === "ask_teammate" ? "RESULT:\nANSWER from" : "RESULT:\nDONE by";
         const asked = msgs.slice(turnStart).filter((m) => m.content.startsWith(counted)).length;
@@ -775,11 +803,11 @@ export const useTeamStore = defineStore("team", () => {
     taskId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
     taskRequest = request;
     await guarded(async () => {
-      if (!only) setStatus("Lead", "Planning the steps");
+      if (!only) setStatus(leadName(), "Planning the steps");
       if (!root.value) throw new Error("Choose a project folder first.");
       const steps = only ? [{ agent: only, task: request }] : await plan(request);
       add("plan", steps.map((s, i) => `${i + 1}. ${s.agent}: ${s.task}`).join("\n"));
-      if (!only) note("Lead", "done", `Planned ${steps.length} step${steps.length === 1 ? "" : "s"}`);
+      if (!only) note(leadName(), "done", `Planned ${steps.length} step${steps.length === 1 ? "" : "s"}`);
       for (const [i, s] of steps.entries()) {
         const label = agents.value.find((a) => a.id === s.agent)!.label;
         if (!notes.value[label]) note(label, "queued", `Step ${i + 1} of ${steps.length}: ${s.task}`);
@@ -918,7 +946,7 @@ export const useTeamStore = defineStore("team", () => {
     const app = agent.tools.includes("serverapp");
     const doing = Object.entries(notes.value).map(([who, n]) => `- ${who}: ${n.phase}, ${n.text}`.slice(0, 300)).join("\n");
     const system =
-      `You are the ${agent.label} agent.\n${agent.prompt.trim()}\n\n${APP_CONTEXT}\n` +
+      `${identity(agent)}\n${agent.prompt.trim()}\n\n${APP_CONTEXT}\n` +
       `Project folder: ${root.value || "none yet"}.\n` +
       "You are talking with the user while your teammates are working. Reply with EXACTLY ONE JSON object per turn.\nAvailable actions:\n" +
       files.map((t) => TOOL_HELP[t]).join("\n") +
@@ -985,10 +1013,168 @@ export const useTeamStore = defineStore("team", () => {
     }
   }
 
+  // ------------------------------------------------------------ town hall meetings
+
+  /** What has been said at the table. `who` is an agent id, or "you". */
+  const meeting = ref<{ who: AgentId; text: string; failed?: boolean }[]>([]);
+  const speaking = ref<AgentId>();
+  const meetingOpen = ref(false);
+  let meetingTurn = 0;
+
+  const nameOf = (who: AgentId) => (who === "you" ? "User" : (agents.value.find((a) => a.id === who)?.label ?? who));
+  const minutes = () => meeting.value.filter((l) => !l.failed).slice(-30).map((l) => `${nameOf(l.who)}: ${l.text}`).join("\n");
+
+  function stopMeeting() {
+    meetingTurn++;
+    speaking.value = undefined;
+  }
+  function clearMeeting() {
+    stopMeeting();
+    meeting.value = [];
+    meetingTask.value = "";
+  }
+
+  /** A job the Lead proposed at the table, waiting for your go-ahead. */
+  const meetingTask = ref("");
+
+  const EVERYONE = /\b(everyone|everybody|all of you|each of you|you all|you guys|round the table)\b|^\s*team\b|\bteam\b[^.?!]*\bupdates?\b|\bupdates?\b[^.?!]*\bteam\b/i;
+  const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  /** Is this agent spoken to, by name or by job? "Lead the way" is not the Lead. */
+  function addressed(agent: AgentDef, text: string): boolean {
+    const names = [agent.label, positionOf(agent)].filter(Boolean).map(escapeRe).join("|");
+    return new RegExp(`(^|[\\s,@])(${names})(?=$|[\\s,:?!.'])`, "i").test(text);
+  }
+
+  /** What is really going on, so an update is not made up. */
+  function statusNow(agent: AgentDef): string {
+    const task = running.value && taskRequest ? `Running now: ${taskRequest}` : resume.value ? `Paused, waiting for Continue: ${taskRequest}` : "No task is running.";
+    const mine = agent.id === "lead" ? Object.entries(notes.value) : Object.entries(notes.value).filter(([who]) => who === agent.label);
+    const lines = mine.map(([who, n]) => `- ${who}: ${n.phase}, ${n.text}`.slice(0, 300)).join("\n");
+    return `\nCurrent status. ${task.slice(0, 600)}\n${lines}${memory.length ? `\nRecently finished:\n${recall(8)}` : "\nNothing has been finished yet."}`;
+  }
+
+  /** One agent's turn at the table. Returns undefined if the meeting was stopped meanwhile. */
+  async function sayAtTable(agent: AgentDef, instruction: string, turn: number): Promise<string | undefined> {
+    speaking.value = agent.id;
+    const messages = [
+      {
+        role: "system",
+        content:
+          `${identity(agent)}\n${agent.prompt.trim()}\n\n${APP_CONTEXT}\nProject folder: ${root.value || "none chosen yet"}.\n` +
+          "You are talking with the user and your teammates around a table in the town hall. This is a conversation: answer the user's latest message directly, follow on from what was said before, " +
+          "and ask a question back when you need to know more. You cannot use tools here. Speak in plain friendly text, no JSON. State only facts from the status below or the conversation; if you do not know, say so.\n" +
+          instruction +
+          statusNow(agent),
+      },
+      { role: "user", content: `The conversation so far:\n${minutes()}\n\nYour turn, ${agent.label}.` },
+    ];
+    // the small local talk model, when one is set, keeps a whole table of answers quick
+    const talk = talkModel.value.trim();
+    const targets: ModelRef[] = [talk ? { provider: "ollama", model: talk } : agent.primary, agent.fallback];
+    let error = "empty reply";
+    for (const target of targets) {
+      try {
+        const reply = chatText(await commands.teamChat(target.provider, target.model, messages)).slice(0, 1500);
+        if (turn !== meetingTurn) return undefined;
+        if (reply) return reply;
+      } catch (e) {
+        error = toMessage(e);
+        if (turn !== meetingTurn) return undefined;
+      }
+    }
+    meeting.value.push({ who: agent.id, text: `Could not answer: ${error}`, failed: true });
+    return "";
+  }
+
+  /**
+   * Say something at the table. Whoever you name answers; "everyone" goes round the table;
+   * otherwise the Lead answers and brings in the people who are needed. Nobody uses tools.
+   */
+  async function meet(text: string) {
+    const topic = text.trim();
+    if (!topic || speaking.value) return;
+    const turn = ++meetingTurn;
+    meeting.value.push({ who: "you", text: topic });
+    meetingTask.value = "";
+
+    const lead = agents.value.find((a) => a.id === "lead")!;
+    const others = agents.value.filter((a) => a.id !== "lead");
+    const named = EVERYONE.test(topic) ? [] : agents.value.filter((a) => addressed(a, topic));
+    const round = EVERYONE.test(topic);
+    const brief = "Answer in at most 3 short sentences, from your own job. Do not repeat what others said.";
+
+    /** Speaks for one agent; false when the meeting was stopped. */
+    async function hear(agent: AgentDef, instruction: string): Promise<boolean> {
+      if (isBusy(agent.label)) {
+        meeting.value.push({ who: agent.id, text: `I am busy working: ${notes.value[agent.label]?.text ?? "on a task"}` });
+        return true;
+      }
+      const reply = await sayAtTable(agent, instruction, turn);
+      if (reply) meeting.value.push({ who: agent.id, text: reply });
+      return reply !== undefined;
+    }
+    /** The Lead's turn may end with lines that invite people or propose a job. */
+    async function hearLead(instruction: string, mayInvite: boolean): Promise<AgentDef[] | undefined> {
+      const help =
+        "\nIf the user wants something done, or agrees to something that needs doing, end with a last line: TASK: <the whole job, with every detail needed>. The user decides whether to start it, so never claim it is already started." +
+        (mayInvite ? `\nIf teammates know this better than you, end with a line: ASK: <their ids>. Ids: ${others.map((a) => (positionOf(a) ? `${a.id} (${a.label})` : a.id)).join(", ")}. Only those who are really needed.` : "");
+      const reply = await sayAtTable(lead, instruction + help, turn);
+      if (reply === undefined) return undefined;
+      const job = /^\W*TASK:\s*([\s\S]+)$/im.exec(reply)?.[1]?.trim() ?? "";
+      const ask = /^\W*ASK:\s*(.+)$/im.exec(reply)?.[1] ?? "";
+      const said = reply.replace(/^\W*TASK:[\s\S]*$/im, "").replace(/^\W*ASK:.*$/im, "").trim();
+      if (said || job) meeting.value.push({ who: "lead", text: said || "Here is what I suggest we do." });
+      meetingTask.value = job.slice(0, 4000);
+      return mayInvite ? others.filter((a) => ask.split(/[,;]/).some((n) => [a.id, a.label.toLowerCase()].includes(n.trim().toLowerCase().replace(/\.$/, "")))) : [];
+    }
+
+    if (named.length) {
+      for (const a of named) {
+        if (a.id === "lead") {
+          if ((await hearLead("You were asked directly.", false)) === undefined) return;
+        } else if (!(await hear(a, `You were asked directly. ${brief}`))) return;
+      }
+    } else if (round) {
+      for (const a of others) if (!(await hear(a, `The user asked the whole team. ${brief} If it is not your area, say so in one sentence.`))) return;
+      if ((await hearLead("Everyone has spoken. Sum up in a few sentences and say what happens next.", false)) === undefined) return;
+      const summary = meeting.value[meeting.value.length - 1];
+      if (summary?.who === "lead" && !summary.failed) remember("lead", `meeting about: ${topic.slice(0, 120)}`, summary.text);
+    } else {
+      const invited = await hearLead("Answer the user yourself, briefly. If they only opened the meeting, give a one or two sentence update and ask what they want to talk about.", true);
+      if (invited === undefined) return;
+      for (const a of invited) if (!(await hear(a, `The Lead brought you in. ${brief}`))) return;
+    }
+    speaking.value = undefined;
+  }
+
+  /** Start the proposed job, or hand over the whole discussion. */
+  function actOnMeeting() {
+    if (running.value || speaking.value || !meeting.value.length) return;
+    const job = meetingTask.value || `Carry out what was agreed in this team meeting.\n\n${minutes().slice(-4000)}`;
+    meetingTask.value = "";
+    meetingOpen.value = false;
+    void run(job);
+  }
+
   /** Send one message to one agent. It may use its tools before answering. */
+  /** A plain request for a meeting is obeyed without asking a model, which might miss it. */
+  function asksForMeeting(text: string): boolean {
+    const name = leadName().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`^\\s*(?:(?:hey|hi|ok|okay)[, ]+)?(?:(?:lead|${name})[,: ]+)?(?:please |can you |could you |let'?s )?(?:call|have|hold|start|set up|schedule)(?: for)? (?:a |an |the )?(?:(?:team|town ?hall|quick) )*meeting\\b`, "i").test(text);
+  }
+  function openMeeting(topic: string) {
+    meetingOpen.value = true;
+    void meet(topic);
+  }
+
   async function talk(id: AgentId, text: string) {
     const agent = agents.value.find((a) => a.id === id);
     if (!agent || !text.trim() || asides.value[id] || isBusy(agent.label)) return;
+    if (id === "lead" && asksForMeeting(text)) {
+      say(id, "you", text.trim());
+      say(id, "agent", "Everyone to the town hall. The meeting is starting.");
+      return openMeeting(text.trim());
+    }
     if (running.value) return aside(agent, text.trim());
     say(id, "you", text.trim());
     await guarded(async () => {
@@ -1010,6 +1196,9 @@ export const useTeamStore = defineStore("team", () => {
         throw e;
       }
     });
+    const topic = calledMeeting;
+    calledMeeting = "";
+    if (topic) openMeeting(topic);
   }
 
   function isEdited(a: AgentDef): boolean {
@@ -1019,5 +1208,5 @@ export const useTeamStore = defineStore("team", () => {
   // without the desktop app there is nothing to restore
   void restore().catch(() => {});
 
-  return { chats, talk, asides, isBusy, stopAside, clearChat, helpers, maxStepRounds, maxTaskRounds, resume, continueRun, isEdited, saveAgent, removeAgent, agents, root, autoWrites, autoApp, talkModel, visit, keySet, log, running, approval, status, notes, refreshKey, setKey, reset, decide, stop, run };
+  return { meetingTask, meeting, speaking, meetingOpen, meet, stopMeeting, clearMeeting, actOnMeeting, chats, talk, asides, isBusy, stopAside, clearChat, helpers, maxStepRounds, maxTaskRounds, resume, continueRun, isEdited, saveAgent, removeAgent, agents, root, autoWrites, autoApp, talkModel, visit, keySet, log, running, approval, status, notes, refreshKey, setKey, reset, decide, stop, run };
 });

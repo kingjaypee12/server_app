@@ -74,16 +74,16 @@ const label = "text-xs font-medium text-text-secondary";
       <header class="border-b border-border-subtle px-5 py-3">
         <h2 class="text-base font-semibold">{{ isNew ? "New agent" : `Edit ${agent?.label}` }}</h2>
         <p class="mt-0.5 text-xs text-text-secondary">
-          {{ isNew ? "Create a specialist, give it a prompt and choose its models." : isCustom ? "Your custom agent." : "Built-in position. You can change its prompt and models." }}
+          {{ isNew ? "Create a specialist, give it a prompt and choose its models." : isCustom ? "Your custom agent." : "Built-in position. You can change its name, prompt and models." }}
         </p>
       </header>
 
       <div class="flex flex-col gap-4 overflow-y-auto px-5 py-4">
+        <label class="flex flex-col gap-1">
+          <span :class="label">Name</span>
+          <input v-model="draft.label" :class="field" :maxlength="isCustom ? 40 : 30" :placeholder="builtIn ? `e.g. Simon (${builtIn.label})` : 'e.g. Database Designer'" autocomplete="off" />
+        </label>
         <template v-if="isCustom">
-          <label class="flex flex-col gap-1">
-            <span :class="label">Name</span>
-            <input v-model="draft.label" :class="field" maxlength="40" placeholder="e.g. Database Designer" autocomplete="off" />
-          </label>
           <label class="flex flex-col gap-1">
             <span :class="label">What it does (one line, the lead reads this when planning)</span>
             <input v-model="draft.role" :class="field" maxlength="200" placeholder="e.g. Designs schemas, indexes and migrations" autocomplete="off" />

@@ -1,9 +1,12 @@
 <script setup lang="ts">
-import { Maximize2, Minimize2 } from "lucide-vue-next";
+import { Maximize2, Minimize2, Users } from "lucide-vue-next";
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
-import { useTeamStore } from "../../stores/team";
+import { positionOf, useTeamStore } from "../../stores/team";
 import type { AgentDef, AgentNote, Phase } from "../../stores/team";
 import { boxOf, canStand, createScene, findPath, follow, L, loadSprites, nearestFree, type Pt, type VillageObject, type Walker } from "./village/engine";
+import { createFishing } from "./village/fishing";
+import { createForage } from "./village/forage";
+import { createGreetings } from "./village/greetings";
 import { createLife, roadSpot } from "./village/life";
 
 const props = defineProps<{ agents: AgentDef[]; notes: Record<string, AgentNote>; chatting?: string; visit?: { who: string; to: string } }>();
@@ -69,7 +72,7 @@ const homeOf = (a: AgentDef): Site => {
     return { key: `home:${a.id}`, label: a.label, spot: { x: p.spot.x + 48, y: p.spot.y }, owner: a.id };
   }
   const own = HOMES[a.id];
-  if (own) return { ...own, label: a.id === "lead" ? own.label : a.label };
+  if (own) return a.id === "lead" ? { ...own, sub: a.label } : { ...own, label: a.label, sub: positionOf(a) || own.sub };
   const i = props.agents.filter((x) => !HOMES[x.id] && !x.helperOf).findIndex((x) => x.id === a.id);
   const p = SQUARE[i % SQUARE.length];
   return { key: `home:${a.id}`, label: a.label, spot: { x: p.x + Math.floor(i / SQUARE.length) * 24, y: p.y }, owner: a.id };
@@ -238,6 +241,15 @@ function keydown(e: KeyboardEvent) {
   if (k in KEYS) {
     e.preventDefault();
     held.add(k);
+  } else if (k === "h" && !e.repeat) {
+    e.preventDefault();
+    harvest();
+  } else if (k === "f" && !e.repeat) {
+    e.preventDefault();
+    feed();
+  } else if (k === "g" && !e.repeat) {
+    e.preventDefault();
+    greet();
   } else if (k === "e" && nearby.value) {
     e.preventDefault();
     held.clear();
@@ -283,6 +295,43 @@ const nearby = computed(() => {
 /** How far from home an idle agent strolls. */
 const STROLL = 300;
 const life = createLife();
+const forage = createForage();
+const fishing = createFishing(() => forage.add("fish"));
+const basket = shallowRef(forage.basket());
+/** What you can do where you stand, for the buttons by your villager. */
+const chores = shallowRef<{ harvest?: string; feed?: string }>({});
+function lookAround() {
+  const plant = forage.ripe(me);
+  const animal = life.nearest(me);
+  const harvest = plant ? forage.cropOf(plant) : undefined;
+  const feed = animal && forage.offer(animal) ? (animal.kind === "bird" ? "birds" : animal.kind) : undefined;
+  if (harvest !== chores.value.harvest || feed !== chores.value.feed) chores.value = { harvest, feed };
+  const next = forage.basket();
+  if (JSON.stringify(next) !== JSON.stringify(basket.value)) basket.value = next;
+}
+function harvest() {
+  if (forage.harvest(me)) lookAround();
+}
+function feed() {
+  const animal = life.nearest(me);
+  if (!animal || !forage.give(me, animal)) return;
+  life.feed(animal, me);
+  lookAround();
+}
+const greetings = createGreetings();
+/** Wave at whoever is closest: an agent or a neighbour. No model is asked. */
+function greet() {
+  let them: Walker | undefined;
+  let best = REACH;
+  for (const w of [...actors.values(), ...life.walkers]) {
+    const d = Math.hypot(w.x - me.x, w.y - me.y);
+    if (d <= best) {
+      them = w;
+      best = d;
+    }
+  }
+  greetings.wave(me, them);
+}
 function step(dt: number): boolean {
   let moved = false;
   for (const agent of props.agents) {
@@ -335,10 +384,16 @@ function frame(ts: number) {
   if (stepMe(dt)) myPos.value = { x: me.x, y: me.y };
   else if (!held.size) me.walking = false;
   arrive();
-  if (!reduced) life.step(dt, me);
+  if (!reduced) {
+    life.step(dt, me);
+    fishing.step(dt, me);
+  }
+  greetings.step(dt, [...actors.values()]);
+  forage.step(dt);
+  lookAround();
   draw(reduced ? 0 : ts / 1000);
 }
-const draw = (t: number) => scene?.(t, [...actors.values(), ...life.walkers, me], lit.value, life.extras(t));
+const draw = (t: number) => scene?.(t, [...actors.values(), ...life.walkers, me], lit.value, [...life.extras(t), ...fishing.extras(), ...greetings.extras(t), ...forage.extras()]);
 onMounted(async () => {
   try {
     const imgs = await loadSprites();
@@ -410,6 +465,8 @@ const signStyle = (s: Site) => {
   const y = b ? Math.max(6, b.y + b.h * 0.14) : s.spot.y - 24;
   return { left: pct(x, L.w), top: pct(y, L.h), fontSize: `max(9px, ${u(20)})` };
 };
+const hall = PLACES.hall.object;
+const hallDoor = hall ? { left: pct(boxOf(hall).x + boxOf(hall).w / 2, L.w), top: pct(boxOf(hall).y + boxOf(hall).h * 0.72, L.h) } : undefined;
 const summary = computed(() => figures.value.map((f) => `${f.agent.label}: ${f.phase}${f.text ? `, ${f.text}` : ""}`).join(". "));
 </script>
 
@@ -422,6 +479,9 @@ const summary = computed(() => figures.value.map((f) => `${f.agent.label}: ${f.p
         <button type="button" class="size-button bg-accent-lime text-app-bg" @click="team.decide(true)">Allow</button>
         <button type="button" class="size-button border border-border-subtle" @click="team.decide(false)">Deny</button>
       </div>
+      <button type="button" class="size-button flex items-center gap-1.5 border border-accent-lime text-accent-lime" @click="team.meetingOpen = true">
+        <Users :size="13" aria-hidden="true" /> Town hall meeting
+      </button>
       <button type="button" class="size-button flex items-center gap-1.5 border border-border-subtle text-text-secondary hover:text-text-primary" :aria-pressed="full" @click="toggleFull">
         <component :is="full ? Minimize2 : Maximize2" :size="13" aria-hidden="true" />
         {{ full ? "Exit full screen (Esc)" : "Full screen" }}
@@ -439,12 +499,24 @@ const summary = computed(() => figures.value.map((f) => `${f.agent.label}: ${f.p
           </span>
         </template>
 
+        <!-- the hall's door: step inside to the meeting table -->
+        <button v-if="hallDoor" type="button" class="tag" :style="{ position: 'absolute', ...hallDoor, transform: 'translate(-50%, -50%)', zIndex: 25, fontSize: `max(9px, ${u(18)})` }" @click="team.meetingOpen = true">Enter hall</button>
+
         <div class="figure me" :style="{ left: pct(myPos.x, L.w), top: pct(myPos.y, L.h), zIndex: 30 }">
           <span class="tag you" :style="{ fontSize: `max(9px, ${u(18)})` }">You</span>
         </div>
-        <button v-if="nearby && live[nearby.label]" type="button" class="talk" :style="{ left: pct(live[nearby.label].x, L.w), top: pct(live[nearby.label].y - 88, L.h), fontSize: `max(10px, ${u(20)})` }" @click="goTalk(nearby)">
+        <button v-if="nearby && live[nearby.label]" type="button" class="talk" :style="{ left: pct(live[nearby.label].x, L.w), top: pct(live[nearby.label].y - 88, L.h), fontSize: `max(9px, ${u(15)})` }" @click="goTalk(nearby)">
           Talk to {{ nearby.label }} (E)
         </button>
+        <button v-if="nearby && live[nearby.label]" type="button" class="talk" :style="{ left: pct(live[nearby.label].x, L.w), top: pct(live[nearby.label].y - 116, L.h), fontSize: `max(9px, ${u(15)})` }" @click="greet">
+          👋 Greet (G)
+        </button>
+
+        <button v-if="chores.harvest" type="button" class="talk" :style="{ left: pct(myPos.x, L.w), top: pct(myPos.y + 52, L.h), fontSize: `max(9px, ${u(15)})` }" @click="harvest">Harvest {{ chores.harvest }} (H)</button>
+        <button v-if="chores.feed" type="button" class="talk" :style="{ left: pct(myPos.x, L.w), top: pct(myPos.y + (chores.harvest ? 76 : 52), L.h), fontSize: `max(9px, ${u(15)})` }" @click="feed">Feed the {{ chores.feed }} (F)</button>
+        <p v-if="basket.length" class="basket" :style="{ fontSize: `max(10px, ${u(20)})` }" :aria-label="`Your basket: ${basket.map((b) => `${b.count} ${b.name}`).join(', ')}`">
+          🧺 <span v-for="b in basket" :key="b.name">{{ b.icon }} {{ b.count }}</span>
+        </p>
 
         <div
           v-for="f in figures"
@@ -460,7 +532,7 @@ const summary = computed(() => figures.value.map((f) => `${f.agent.label}: ${f.p
         </div>
       </div>
     </div>
-    <p v-if="!full" class="mt-2 text-xs text-text-secondary">Agents walk to the Library to read, the Workshop to write, the Control mill to run commands, the Gate to check sites, and the Town Hall when they need your approval. Move your villager with WASD, the arrow keys or a click, then press E to talk. Clicking an agent or their house walks you there. Teammates walk over to each other to talk. Agents with nothing to do take a stroll, and stop when you come near.</p>
+    <p v-if="!full" class="mt-2 text-xs text-text-secondary">Agents walk to the Library to read, the Workshop to write, the Control mill to run commands, the Gate to check sites, and the Town Hall when they need your approval. Move your villager with WASD, the arrow keys or a click, then press E to talk or G to wave hello. Press H by a tree, bush or garden patch to harvest, and F near the cats, dog or birds to feed them. Waving, harvesting and feeding are free: they ask no model. Clicking an agent or their house walks you there. Teammates walk over to each other to talk. Agents with nothing to do take a stroll, and stop when you come near.</p>
     <p class="sr-only" role="status" aria-live="polite">{{ summary }}</p>
   </div>
   </Teleport>
@@ -539,7 +611,8 @@ const summary = computed(() => figures.value.map((f) => `${f.agent.label}: ${f.p
   position: absolute;
   z-index: 50;
   transform: translate(-50%, -100%);
-  padding: 2px 8px;
+  padding: 0 6px;
+  opacity: 0.65;
   border: 1px solid #16210a;
   border-radius: 999px;
   background: #b4e04a;
@@ -547,6 +620,24 @@ const summary = computed(() => figures.value.map((f) => `${f.agent.label}: ${f.p
   font-weight: 700;
   white-space: nowrap;
   cursor: pointer;
+}
+.talk:hover,
+.talk:focus-visible {
+  opacity: 1;
+}
+.basket {
+  position: absolute;
+  right: 1%;
+  bottom: 1%;
+  z-index: 40;
+  display: flex;
+  gap: 8px;
+  margin: 0;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgba(20, 14, 8, 0.75);
+  color: #fff;
+  font-weight: 600;
 }
 .town:focus-visible {
   outline: 2px solid #b4e04a;

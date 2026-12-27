@@ -22,6 +22,13 @@ interface Roamer extends Walker {
   /** Seconds left standing still. */
   rest: number;
   coat: [string, string];
+  /** Seconds left enjoying a treat from you. */
+  fed: number;
+}
+/** An animal close enough to be given something. */
+export interface Animal {
+  kind: "cat" | "dog" | "bird";
+  pos: Pt;
 }
 interface Bird extends Pt {
   from: Pt;
@@ -30,6 +37,8 @@ interface Bird extends Pt {
   flight: number;
   wait: number;
   side: number;
+  /** Seconds left pecking at your food, during which nothing scares it off. */
+  fed: number;
   /** Seconds the current flight takes. */
   airtime: number;
 }
@@ -38,7 +47,7 @@ const rest = (kind: Kind) => (kind === "cat" ? 5 + Math.random() * 12 : kind ===
 
 function roamer(kind: Kind, id: string, speed: number, coat: [string, string] = ["", ""]): Roamer {
   const p = roadSpot();
-  return { ...p, kind, id, speed, coat, path: [], dir: 0, walking: false, rest: Math.random() * 3 };
+  return { ...p, kind, id, speed, coat, path: [], dir: 0, walking: false, rest: Math.random() * 3, fed: 0 };
 }
 
 /** Side view, facing right; mirrored when walking left. */
@@ -152,15 +161,26 @@ export function createLife() {
   const birds: Bird[] = Array.from({ length: 6 }, (_, i) => {
     const flock = i < 3 ? { x: 640, y: 420 } : { x: 900, y: 660 };
     const p = roadSpot(flock, 140);
-    return { ...p, from: p, to: p, flight: 1, wait: Math.random() * 6, side: i % 2 ? 1 : -1, airtime: 1 };
+    return { ...p, from: p, to: p, flight: 1, wait: Math.random() * 6, side: i % 2 ? 1 : -1, airtime: 1, fed: 0 };
   });
 
+  /** Head for a new place on the wing. */
+  function takeOff(b: Bird, to: Pt) {
+    b.from = { x: b.x, y: b.y };
+    b.to = to;
+    b.side = to.x > b.from.x ? 1 : -1;
+    b.airtime = Math.max(1.8, Math.hypot(to.x - b.x, to.y - b.y) / BIRD_SPEED);
+    b.flight = 0;
+  }
+
   function move(a: Roamer, dt: number, you: Pt) {
+    a.fed = Math.max(0, a.fed - dt);
     if (follow(a, a.speed * dt)) {
       // animals are drawn side-on, so keep the last left or right they faced
       if (a.kind !== "folk" && a.path.length) a.dir = a.path[0].x < a.x ? 3 : 1;
       return;
     }
+    if (a.fed > 0) a.dir = you.x < a.x ? 3 : 1; // looking at you, hoping for more
     a.rest -= dt;
     if (a.rest > 0) return;
     a.rest = rest(a.kind);
@@ -170,6 +190,7 @@ export function createLife() {
   }
 
   function fly(b: Bird, dt: number, scared: Pt[]) {
+    b.fed = Math.max(0, b.fed - dt);
     if (b.flight < 1) {
       b.flight = Math.min(1, b.flight + dt / b.airtime);
       // gather speed leaving the ground and slow down to land
@@ -179,17 +200,14 @@ export function createLife() {
       b.y = b.from.y + (b.to.y - b.from.y) * along;
       return;
     }
+    if (b.fed > 0) return;
     b.wait -= dt;
     const startled = scared.some((p) => Math.hypot(p.x - b.x, p.y - b.y) < 60);
     if (b.wait > 0 && !startled) return;
-    b.from = { x: b.x, y: b.y };
     // a flight worth taking: a short one looks like a hop
     let to = roadSpot(b, 600);
     for (let i = 0; i < 8 && Math.hypot(to.x - b.x, to.y - b.y) < 260; i++) to = roadSpot(b, 600);
-    b.to = to;
-    b.side = to.x > b.from.x ? 1 : -1;
-    b.airtime = Math.max(1.8, Math.hypot(to.x - b.x, to.y - b.y) / BIRD_SPEED);
-    b.flight = 0;
+    takeOff(b, to);
     b.wait = 7 + Math.random() * 14;
   }
 
@@ -198,6 +216,38 @@ export function createLife() {
       for (const a of [...folk, ...animals]) move(a, dt, you);
       const dog = animals[2];
       for (const b of birds) fly(b, dt, [you, dog, ...folk]);
+    },
+    /** The closest hungry animal: a cat or dog at your feet, or birds a short way off. */
+    nearest(you: Pt): Animal | undefined {
+      let best: Animal | undefined;
+      let bestD = Infinity;
+      const consider = (kind: Animal["kind"], pos: Pt & { fed: number }, reach: number) => {
+        const d = Math.hypot(pos.x - you.x, pos.y - you.y);
+        if (pos.fed <= 0 && d <= reach && d / reach < bestD) {
+          best = { kind, pos };
+          bestD = d / reach;
+        }
+      };
+      for (const a of animals) consider(a.kind as "cat" | "dog", a, 90);
+      for (const b of birds) consider("bird", b, 190);
+      return best;
+    },
+    /** It comes over to you. Food for one bird brings the whole flock. */
+    feed(animal: Animal, you: Pt) {
+      const pet = animals.find((a) => a === animal.pos);
+      if (pet) {
+        pet.fed = 9;
+        pet.rest = 7;
+        pet.path = findPath(pet, nearestFree({ x: you.x + (pet.x < you.x ? -40 : 40), y: you.y + 6 }), true);
+        return;
+      }
+      birds.forEach((b, i) => {
+        if (Math.hypot(b.x - you.x, b.y - you.y) > 600) return;
+        const angle = (i / birds.length) * Math.PI * 2;
+        takeOff(b, nearestFree({ x: you.x + Math.cos(angle) * 58, y: you.y + 14 + Math.sin(angle) * 30 }));
+        b.fed = b.airtime + 7;
+        b.wait = 3 + Math.random() * 5;
+      });
     },
     /** The neighbours are drawn like any other villager. */
     walkers: folk as Walker[],

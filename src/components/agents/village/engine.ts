@@ -97,6 +97,20 @@ const onBridge = (x: number, y: number) =>
         ? x > r.x && x < r.x + r.w && y >= r.y - 12 && y <= r.y + r.h
         : x >= r.x - 14 && x <= r.x + r.w && y > r.y + 12 && y < r.y + r.h - 4,
   );
+const inWater = (x: number, y: number) => L.water.some((p) => inPoly(x, y, p));
+
+/** If p is on a bridge, somewhere in the water within casting distance, and the way to face it (0 down, 1 right, 2 up, 3 left). */
+export function fishingSpot(p: Pt): (Pt & { dir: number }) | undefined {
+  if (!onBridge(p.x, p.y)) return undefined;
+  // a float under a tree or behind a roof could not be seen
+  const hidden = (x: number, y: number) => L.objects.some((o) => { const b = boxOf(o); return x > b.x - 6 && x < b.x + b.w + 6 && y > b.y - 6 && y < b.y + b.h + 6; });
+  const clear = (x: number, y: number) => x >= 8 && x < L.w - 8 && y >= 8 && y < L.h - 8 && inWater(x, y) && !hidden(x, y) && !L.bridges.some((r) => x > r.x - 6 && x < r.x + r.w + 6 && y > r.y - 6 && y < r.y + r.h + 6);
+  for (let far = 60; far <= 120; far += 10)
+    for (const [dir, x, y] of [[1, p.x + far, p.y - 4], [3, p.x - far, p.y - 4], [0, p.x + 14, p.y + far], [2, p.x + 14, p.y - far]])
+      if (clear(x, y)) return { x, y, dir };
+  return undefined;
+}
+
 const solidPoint = (x: number, y: number) =>
   x < 0 ||
   x >= L.w ||
