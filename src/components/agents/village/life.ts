@@ -30,6 +30,8 @@ interface Bird extends Pt {
   flight: number;
   wait: number;
   side: number;
+  /** Seconds the current flight takes. */
+  airtime: number;
 }
 
 const rest = (kind: Kind) => (kind === "cat" ? 5 + Math.random() * 12 : kind === "dog" ? 1 + Math.random() * 4 : 2 + Math.random() * 7);
@@ -92,31 +94,55 @@ function drawAnimal(ctx: CanvasRenderingContext2D, a: Roamer, t: number) {
   ctx.restore();
 }
 
+/** How fast a bird crosses the town, in pixels a second. */
+const BIRD_SPEED = 130;
+
+/** Take off, stay level, come down: 0 on the ground, 1 at cruising height. */
+function altitude(flight: number): number {
+  const k = Math.max(0, Math.min(1, flight / 0.22, (1 - flight) / 0.3));
+  return k * k * (3 - 2 * k);
+}
+
 function drawBird(ctx: CanvasRenderingContext2D, b: Bird, t: number) {
   const flying = b.flight < 1;
-  const lift = flying ? Math.sin(Math.PI * b.flight) * 110 : 0;
+  const high = flying ? altitude(b.flight) : 0;
   const x = Math.round(b.x);
-  const y = Math.round(b.y - lift);
+  const bob = high > 0.9 ? Math.sin(t * 5 + b.side * 2) * 2 : 0;
+  const y = Math.round(b.y - high * 42 + bob);
+  const dir = b.side > 0 ? 1 : -1;
   ctx.save();
   ctx.translate(x, b.y);
   ctx.scale(1.6, 1.6);
   ctx.translate(-x, -b.y);
-  ctx.fillStyle = "rgba(0,0,0,.2)";
+  // the shadow stays on the ground and fades as the bird climbs
+  ctx.fillStyle = `rgba(0,0,0,${0.2 - high * 0.11})`;
   ctx.fillRect(x - 5, Math.round(b.y) - 1, 10, 3);
-  ctx.fillStyle = "#f4f6fb";
+  /** A rectangle measured forwards from the bird's middle, mirrored when it faces left. */
+  const part = (forward: number, top: number, w: number, h: number, colour: string) => {
+    ctx.fillStyle = colour;
+    ctx.fillRect(dir > 0 ? x + forward : x - forward - w, y + top, w, h);
+  };
   const peck = !flying && Math.floor(t * 3 + b.side * 5) % 7 === 0 ? 3 : 0;
-  ctx.fillRect(x - 5, y - 8, 9, 6);
-  ctx.fillRect(x + (b.side > 0 ? 2 : -5), y - 12 + peck, 5, 5);
-  ctx.fillStyle = "#f2a531";
-  ctx.fillRect(x + (b.side > 0 ? 7 : -8), y - 10 + peck, 3, 2);
-  ctx.fillStyle = "#1d2230";
-  ctx.fillRect(x + (b.side > 0 ? 4 : -4), y - 11 + peck, 2, 2);
-  ctx.fillStyle = "#b9c3d6";
-  if (flying) {
-    const up = Math.floor(t * 12) % 2;
-    ctx.fillRect(x - 10, y - (up ? 14 : 5), 6, 4);
-    ctx.fillRect(x + 4, y - (up ? 14 : 5), 6, 4);
-  } else ctx.fillRect(x - 3, y - 7, 5, 3);
+  // wing frames: raised, level, lowered
+  const frame = flying ? [0, 1, 2, 1][Math.floor(t * 11 + b.side * 3) & 3] : -1;
+  const wing = (colour: string, forward: number) => {
+    if (frame === 0) {
+      part(forward - 2, -12, 5, 5, colour);
+      part(forward - 4, -16, 4, 4, colour);
+    } else if (frame === 1) part(forward - 7, -8, 10, 3, colour);
+    else {
+      part(forward - 2, -4, 5, 4, colour);
+      part(forward - 4, 0, 4, 4, colour);
+    }
+  };
+  if (flying) wing("#8f9bb3", 3); // the far wing
+  part(-5, -8, 9, 6, "#f4f6fb");
+  part(-9, flying ? -8 : -10, 4, 3, "#dfe4ee"); // tail
+  part(2, -12 + peck, 5, 5, "#f4f6fb");
+  part(7, -10 + peck, 3, 2, "#f2a531");
+  part(4, -11 + peck, 2, 2, "#1d2230");
+  if (flying) wing("#b9c3d6", 0);
+  else part(-3, -7, 5, 3, "#b9c3d6");
   ctx.restore();
 }
 
@@ -126,7 +152,7 @@ export function createLife() {
   const birds: Bird[] = Array.from({ length: 6 }, (_, i) => {
     const flock = i < 3 ? { x: 640, y: 420 } : { x: 900, y: 660 };
     const p = roadSpot(flock, 140);
-    return { ...p, from: p, to: p, flight: 1, wait: Math.random() * 6, side: i % 2 ? 1 : -1 };
+    return { ...p, from: p, to: p, flight: 1, wait: Math.random() * 6, side: i % 2 ? 1 : -1, airtime: 1 };
   });
 
   function move(a: Roamer, dt: number, you: Pt) {
@@ -145,19 +171,26 @@ export function createLife() {
 
   function fly(b: Bird, dt: number, scared: Pt[]) {
     if (b.flight < 1) {
-      b.flight = Math.min(1, b.flight + dt / 1.6);
-      b.x = b.from.x + (b.to.x - b.from.x) * b.flight;
-      b.y = b.from.y + (b.to.y - b.from.y) * b.flight;
+      b.flight = Math.min(1, b.flight + dt / b.airtime);
+      // gather speed leaving the ground and slow down to land
+      const f = b.flight;
+      const along = f * f * (3 - 2 * f) * 0.5 + f * 0.5;
+      b.x = b.from.x + (b.to.x - b.from.x) * along;
+      b.y = b.from.y + (b.to.y - b.from.y) * along;
       return;
     }
     b.wait -= dt;
     const startled = scared.some((p) => Math.hypot(p.x - b.x, p.y - b.y) < 60);
     if (b.wait > 0 && !startled) return;
     b.from = { x: b.x, y: b.y };
-    b.to = roadSpot(b, startled ? 420 : 160);
-    b.side = b.to.x > b.from.x ? 1 : -1;
+    // a flight worth taking: a short one looks like a hop
+    let to = roadSpot(b, 600);
+    for (let i = 0; i < 8 && Math.hypot(to.x - b.x, to.y - b.y) < 260; i++) to = roadSpot(b, 600);
+    b.to = to;
+    b.side = to.x > b.from.x ? 1 : -1;
+    b.airtime = Math.max(1.8, Math.hypot(to.x - b.x, to.y - b.y) / BIRD_SPEED);
     b.flight = 0;
-    b.wait = 4 + Math.random() * 9;
+    b.wait = 7 + Math.random() * 14;
   }
 
   return {
