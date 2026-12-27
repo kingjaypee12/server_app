@@ -1,0 +1,605 @@
+<script setup lang="ts">
+import { Maximize2, Minimize2 } from "lucide-vue-next";
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
+import { useTeamStore } from "../../stores/team";
+import type { AgentDef, AgentNote, Phase } from "../../stores/team";
+import { boxOf, canStand, createScene, findPath, follow, L, loadSprites, nearestFree, type Pt, type VillageObject, type Walker } from "./village/engine";
+import { createLife, roadSpot } from "./village/life";
+
+const props = defineProps<{ agents: AgentDef[]; notes: Record<string, AgentNote>; chatting?: string; visit?: { who: string; to: string } }>();
+const emit = defineEmits<{ talk: [agent: AgentDef] }>();
+
+/** Approvals are asked on the page behind, so full screen has to show them too. */
+const team = useTeamStore();
+const full = ref(false);
+async function toggleFull() {
+  full.value = !full.value;
+  await nextTick();
+  town.value?.focus({ preventScroll: true });
+}
+function escape(e: KeyboardEvent) {
+  if (full.value && e.key === "Escape" && !e.defaultPrevented) full.value = false;
+}
+onMounted(() => window.addEventListener("keydown", escape));
+onUnmounted(() => window.removeEventListener("keydown", escape));
+
+/** World units per second. The village is 1536 x 1024. */
+const SPEED = 170;
+
+interface Site {
+  key: string;
+  label: string;
+  sub?: string;
+  object?: VillageObject;
+  /** Where an agent stands while using it. */
+  spot: Pt;
+  owner?: string; // agent id
+}
+
+/** A building in the village, found by sprite name so an edited layout.json still works. */
+function site(key: string, sprite: string, label: string, sub?: string, owner?: string): Site {
+  const object = L.objects.find((o) => o[0] === sprite);
+  const spot = object ? { x: object[1], y: object[2] + 16 } : { x: L.w / 2, y: L.h / 2 };
+  return { key, label, sub, object, spot, owner };
+}
+const HOMES: Record<string, Site> = {
+  lead: site("hall", "town_hall", "Town Hall", "Lead", "lead"),
+  frontend: site("home:frontend", "house_red", "Frontend", undefined, "frontend"),
+  backend: site("home:backend", "house_green", "Backend", undefined, "backend"),
+  devops: site("home:devops", "inn", "DevOps", undefined, "devops"),
+  testing: site("home:testing", "house_purple", "Testing", undefined, "testing"),
+  security: site("home:security", "market_blue", "Security", undefined, "security"),
+};
+const PLACES: Record<string, Site> = {
+  hall: HOMES.lead,
+  library: site("library", "shop_purple", "Library", "reading files"),
+  workshop: site("workshop", "blacksmith", "Workshop", "writing files"),
+  control: site("control", "windmill_tower", "Control mill", "running commands"),
+  gate: { key: "gate", label: "Gate", sub: "checking sites", spot: { x: 341, y: 972 } },
+};
+/** Custom agents have no building; they wait around the town square. */
+const SQUARE: Pt[] = [[660, 450], [876, 450], [660, 610], [876, 610], [700, 362], [836, 362], [590, 362], [946, 362], [590, 666], [946, 666], [420, 362], [1116, 666]].map(([x, y]) => ({ x, y }));
+const TOOL_PLACE: Record<string, string> = { list_dir: "library", read_file: "library", write_file: "workshop", run_cmd: "control", http_probe: "gate", serverapp: "control" };
+
+const homeOf = (a: AgentDef): Site => {
+  // a helper stands beside the agent that started it
+  const parent = a.helperOf ? props.agents.find((x) => x.id === a.helperOf) : undefined;
+  if (parent) {
+    const p = homeOf(parent);
+    return { key: `home:${a.id}`, label: a.label, spot: { x: p.spot.x + 48, y: p.spot.y }, owner: a.id };
+  }
+  const own = HOMES[a.id];
+  if (own) return { ...own, label: a.id === "lead" ? own.label : a.label };
+  const i = props.agents.filter((x) => !HOMES[x.id] && !x.helperOf).findIndex((x) => x.id === a.id);
+  const p = SQUARE[i % SQUARE.length];
+  return { key: `home:${a.id}`, label: a.label, spot: { x: p.x + Math.floor(i / SQUARE.length) * 24, y: p.y }, owner: a.id };
+};
+
+/** The buildings with a name sign. Only the ones whose agent exists, plus the shared places. */
+const signs = computed(() => {
+  const list: (Site & { agent?: AgentDef })[] = [];
+  for (const a of props.agents) if (HOMES[a.id]) list.push({ ...homeOf(a), agent: a });
+  list.push(PLACES.library, PLACES.workshop, PLACES.control, PLACES.gate);
+  return list;
+});
+
+/** Where each agent wants to be. "Thinking" does not move an agent; using a tool does. */
+const where = ref<Record<string, string>>({});
+function placeFor(n: AgentNote | undefined, current: string): string {
+  if (!n) return "home";
+  if (n.phase === "waiting") return "hall";
+  if (n.phase !== "working") return "home";
+  return (n.act && TOOL_PLACE[n.act]) || current;
+}
+watch(
+  () => [props.notes, props.agents] as const,
+  () => {
+    const next: Record<string, string> = {};
+    for (const a of props.agents) next[a.label] = placeFor(props.notes[a.label], where.value[a.label] ?? "home");
+    where.value = next;
+  },
+  { immediate: true },
+);
+const siteOf = (a: AgentDef): Site => {
+  const p = where.value[a.label] ?? "home";
+  return p === "home" ? homeOf(a) : PLACES[p];
+};
+
+/** Agents that share a place stand side by side. */
+const targets = computed(() => {
+  const groups = new Map<string, { site: Site; members: AgentDef[] }>();
+  for (const a of props.agents) {
+    const s = siteOf(a);
+    const g = groups.get(s.key) ?? { site: s, members: [] };
+    g.members.push(a);
+    groups.set(s.key, g);
+  }
+  const out = new Map<string, Pt>();
+  for (const { site: s, members } of groups.values()) members.forEach((a, i) => out.set(a.label, { x: s.spot.x + (i - (members.length - 1) / 2) * 44, y: s.spot.y }));
+  // someone who went to talk stands beside their teammate
+  const other = props.visit && out.get(props.visit.to);
+  if (props.visit && other) out.set(props.visit.who, { x: other.x + 48, y: other.y });
+  return out;
+});
+
+/** Buildings with someone working in them light up. */
+const lit = computed(() => {
+  const s = new Set<VillageObject>();
+  for (const a of props.agents) {
+    const ph = props.notes[a.label]?.phase;
+    const object = siteOf(a).object;
+    if ((ph === "working" || ph === "waiting") && object) s.add(object);
+  }
+  return s;
+});
+
+// ---------------------------------------------------------------- walking
+
+interface Actor extends Walker {
+  path: Pt[];
+  target: Pt;
+  /** Strolling while there is nothing to do, and the seconds until the next stroll. */
+  roaming?: boolean;
+  rest?: number;
+}
+const actors = new Map<string, Actor>();
+const live = shallowRef<Record<string, Pt>>({});
+const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+function publish() {
+  const next: Record<string, Pt> = {};
+  for (const [k, a] of actors) next[k] = { x: a.x, y: a.y };
+  live.value = next;
+}
+watch(
+  [targets, () => props.agents],
+  () => {
+    props.agents.forEach((a) => {
+      const wanted = targets.value.get(a.label);
+      if (!wanted) return;
+      const to = nearestFree(wanted);
+      const actor = actors.get(a.label);
+      if (!actor) {
+        // a new helper steps out from beside its parent and walks to its own spot
+        const parent = a.helperOf ? props.agents.find((x) => x.id === a.helperOf) : undefined;
+        const from = (parent && !reduced && actors.get(parent.label)) || to;
+        const path = from === to ? [] : findPath(from, to);
+        actors.set(a.label, { x: from.x, y: from.y, path, target: to, dir: 0, walking: path.length > 0, id: a.look ?? a.id, small: !!a.helperOf });
+      } else if (actor.target.x !== to.x || actor.target.y !== to.y) {
+        actor.target = to;
+        actor.roaming = false;
+        if (reduced) Object.assign(actor, to, { path: [], walking: false });
+        else actor.path = findPath(actor, to);
+      }
+    });
+    for (const k of [...actors.keys()]) if (!props.agents.some((a) => a.label === k)) actors.delete(k);
+    publish();
+  },
+  { immediate: true },
+);
+// ---------------------------------------------------------------- your villager
+
+const MY_SPEED = 260;
+/** How close you must stand to an agent to talk. */
+const REACH = 90;
+const KEYS: Record<string, [number, number]> = { a: [-1, 0], arrowleft: [-1, 0], d: [1, 0], arrowright: [1, 0], w: [0, -1], arrowup: [0, -1], s: [0, 1], arrowdown: [0, 1] };
+const start = nearestFree({ x: 768, y: 668 });
+const me: Actor = { ...start, path: [], target: start, dir: 0, walking: false, id: "you" };
+const myPos = shallowRef<Pt>({ ...start });
+const held = new Set<string>();
+let meeting: AgentDef | undefined; // who you are walking over to
+const town = ref<HTMLDivElement>();
+
+const distanceTo = (a: AgentDef) => {
+  const p = actors.get(a.label);
+  return p ? Math.hypot(p.x - me.x, p.y - me.y) : Infinity;
+};
+function walkTo(p: Pt) {
+  const to = nearestFree(p);
+  if (reduced) {
+    Object.assign(me, to, { path: [] });
+    myPos.value = { ...to };
+  } else me.path = findPath(me, to);
+}
+/** Walk over to an agent, then start talking. */
+function goTalk(a: AgentDef) {
+  if (a.helperOf) return;
+  town.value?.focus({ preventScroll: true });
+  meeting = a;
+  const p = actors.get(a.label);
+  if (p && distanceTo(a) > REACH) walkTo({ x: p.x, y: p.y + 48 });
+  arrive();
+}
+function arrive() {
+  if (!meeting || me.path.length) return;
+  const a = meeting;
+  if (distanceTo(a) <= REACH) {
+    meeting = undefined;
+    me.dir = 2; // face them
+    emit("talk", a);
+  } else {
+    const p = actors.get(a.label);
+    // they moved while you were on the way; follow once they stop
+    if (p && !p.path.length) {
+      walkTo({ x: p.x, y: p.y + 48 });
+      if (!me.path.length) meeting = undefined;
+    }
+  }
+}
+function groundClick(e: MouseEvent) {
+  const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+  meeting = undefined;
+  town.value?.focus({ preventScroll: true });
+  walkTo({ x: ((e.clientX - r.left) * L.w) / r.width, y: ((e.clientY - r.top) * L.h) / r.height });
+}
+function keydown(e: KeyboardEvent) {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const k = e.key.toLowerCase();
+  if (k in KEYS) {
+    e.preventDefault();
+    held.add(k);
+  } else if (k === "e" && nearby.value) {
+    e.preventDefault();
+    held.clear();
+    emit("talk", nearby.value);
+  }
+}
+const keyup = (e: KeyboardEvent) => held.delete(e.key.toLowerCase());
+function stepMe(dt: number): boolean {
+  let dx = 0;
+  let dy = 0;
+  for (const k of held) {
+    dx += KEYS[k][0];
+    dy += KEYS[k][1];
+  }
+  if (dx || dy) {
+    me.path = [];
+    meeting = undefined;
+    const k = (MY_SPEED * dt) / Math.hypot(dx, dy);
+    me.dir = dy > 0 ? 0 : dy < 0 ? 2 : dx > 0 ? 1 : 3;
+    if (canStand(me.x + dx * k, me.y)) me.x += dx * k;
+    if (canStand(me.x, me.y + dy * k)) me.y += dy * k;
+    me.walking = true;
+    return true;
+  }
+  return follow(me, MY_SPEED * dt);
+}
+/** The agent close enough to talk to. */
+const nearby = computed(() => {
+  let best: AgentDef | undefined;
+  let bestD = REACH;
+  for (const a of props.agents) {
+    const p = live.value[a.label];
+    if (!p || a.helperOf) continue;
+    const d = Math.hypot(p.x - myPos.value.x, p.y - myPos.value.y);
+    if (d <= bestD) {
+      best = a;
+      bestD = d;
+    }
+  }
+  return best;
+});
+
+/** How far from home an idle agent strolls. */
+const STROLL = 300;
+const life = createLife();
+function step(dt: number): boolean {
+  let moved = false;
+  for (const agent of props.agents) {
+    const a = actors.get(agent.label);
+    if (!a) continue;
+    const phase = props.notes[agent.label]?.phase;
+    const busy = phase === "working" || phase === "waiting" || phase === "paused" || !!agent.helperOf;
+    if (busy && a.roaming) {
+      // back to work
+      a.roaming = false;
+      a.path = findPath(a, a.target);
+    } else if (!busy && !reduced) {
+      // stop for a chat when you come near
+      if (Math.hypot(a.x - me.x, a.y - me.y) <= REACH * 1.3) {
+        if (a.roaming && a.path.length) {
+          a.path = [];
+          a.walking = false;
+          a.dir = 0;
+        }
+        a.rest = 3;
+      } else if (!a.path.length) {
+        a.rest = (a.rest ?? 2 + Math.random() * 8) - dt;
+        if (a.rest <= 0) {
+          a.rest = 4 + Math.random() * 10;
+          a.roaming = true;
+          // now and then they go back to their own door
+          a.path = findPath(a, Math.random() < 0.3 ? a.target : roadSpot(a.target, STROLL), true);
+        }
+      }
+    }
+    if (follow(a, (a.roaming ? SPEED * 0.4 : SPEED) * dt)) moved = true;
+  }
+  return moved;
+}
+
+// ---------------------------------------------------------------- drawing
+
+const canvas = ref<HTMLCanvasElement>();
+const loadError = ref<string>();
+let scene: ReturnType<typeof createScene> | undefined;
+let raf = 0;
+let last = 0;
+let gone = false;
+function frame(ts: number) {
+  raf = requestAnimationFrame(frame);
+  if (ts - last < 33) return;
+  const dt = Math.min(0.1, (ts - last) / 1000);
+  last = ts;
+  if (step(dt)) publish();
+  if (stepMe(dt)) myPos.value = { x: me.x, y: me.y };
+  else if (!held.size) me.walking = false;
+  arrive();
+  if (!reduced) life.step(dt, me);
+  draw(reduced ? 0 : ts / 1000);
+}
+const draw = (t: number) => scene?.(t, [...actors.values(), ...life.walkers, me], lit.value, life.extras(t));
+onMounted(async () => {
+  try {
+    const imgs = await loadSprites();
+    const ctx = canvas.value?.getContext("2d");
+    if (gone || !ctx) return;
+    scene = createScene(imgs, ctx);
+    draw(0);
+    raf = requestAnimationFrame(frame);
+  } catch (e) {
+    loadError.value = e instanceof Error ? e.message : String(e);
+  }
+});
+onUnmounted(() => {
+  gone = true;
+  cancelAnimationFrame(raf);
+});
+
+// ---------------------------------------------------------------- overlay (text stays crisp)
+
+const BADGE: Record<Phase, { glyph: string; cls: string } | undefined> = {
+  queued: { glyph: "z", cls: "bg-text-secondary text-app-bg" },
+  working: undefined,
+  waiting: { glyph: "!", cls: "bg-warning text-app-bg" },
+  paused: { glyph: "II", cls: "bg-warning text-app-bg" },
+  done: { glyph: "✓", cls: "bg-accent-lime text-app-bg" },
+  error: { glyph: "×", cls: "bg-danger text-app-bg" },
+};
+/** A tick or cross is news: it goes away once you have looked, or after a while. */
+const BADGE_MS = 30_000;
+const now = ref(Date.now());
+const checked = ref<Record<string, number>>({}); // agent label -> the note you have seen
+watch(
+  () => [props.chatting, props.notes] as const,
+  () => {
+    const a = props.agents.find((x) => x.id === props.chatting);
+    const n = a && props.notes[a.label];
+    if (a && n && checked.value[a.label] !== n.since) checked.value = { ...checked.value, [a.label]: n.since };
+  },
+  { immediate: true },
+);
+let clock = 0;
+onMounted(() => (clock = window.setInterval(() => (now.value = Date.now()), 1000)));
+onUnmounted(() => window.clearInterval(clock));
+function phaseOf(label: string): Phase | "idle" {
+  const n = props.notes[label];
+  if (!n) return "idle";
+  const news = n.phase === "done" || n.phase === "error";
+  return news && (checked.value[label] === n.since || now.value - n.since > BADGE_MS) ? "idle" : n.phase;
+}
+const figures = computed(() =>
+  props.agents.flatMap((a) => {
+    const p = live.value[a.label];
+    if (!p) return [];
+    const n = props.notes[a.label];
+    return [{ agent: a, x: p.x, y: p.y, phase: phaseOf(a.label), text: n && phaseOf(a.label) !== "idle" && n.phase !== "done" && n.phase !== "queued" ? n.text : undefined }];
+  }),
+);
+const pct = (v: number, of: number) => `${(v / of) * 100}%`;
+const u = (n: number) => `calc(var(--u) * ${n})`;
+const boxStyle = (o: VillageObject) => {
+  const b = boxOf(o);
+  return { left: pct(b.x, L.w), top: pct(b.y, L.h), width: pct(b.w, L.w), height: pct(b.h, L.h) };
+};
+/** A sign sits on the roof of its building. */
+const signStyle = (s: Site) => {
+  const b = s.object ? boxOf(s.object) : undefined;
+  // the gate is the south bridge, so its sign stands beside it
+  const x = b ? s.spot.x : s.spot.x - 130;
+  const y = b ? Math.max(6, b.y + b.h * 0.14) : s.spot.y - 24;
+  return { left: pct(x, L.w), top: pct(y, L.h), fontSize: `max(9px, ${u(20)})` };
+};
+const summary = computed(() => figures.value.map((f) => `${f.agent.label}: ${f.phase}${f.text ? `, ${f.text}` : ""}`).join(". "));
+</script>
+
+<template>
+  <Teleport to="body" :disabled="!full">
+  <div :class="full ? 'fixed inset-0 z-30 overflow-auto bg-app-bg p-3' : 'rounded-card border border-border-subtle bg-panel-bg p-3'">
+    <div class="mb-2 flex items-center justify-end gap-2">
+      <div v-if="full && team.approval" class="mr-auto flex min-w-0 items-center gap-2 text-xs" role="alertdialog" aria-label="Approval needed">
+        <span class="truncate" :title="team.approval.detail"><b>{{ team.approval.agent }}</b> needs your approval: <code class="font-mono">{{ team.approval.detail }}</code></span>
+        <button type="button" class="size-button bg-accent-lime text-app-bg" @click="team.decide(true)">Allow</button>
+        <button type="button" class="size-button border border-border-subtle" @click="team.decide(false)">Deny</button>
+      </div>
+      <button type="button" class="size-button flex items-center gap-1.5 border border-border-subtle text-text-secondary hover:text-text-primary" :aria-pressed="full" @click="toggleFull">
+        <component :is="full ? Minimize2 : Maximize2" :size="13" aria-hidden="true" />
+        {{ full ? "Exit full screen (Esc)" : "Full screen" }}
+      </button>
+    </div>
+    <p v-if="loadError" class="px-2 py-1 text-xs text-danger">{{ loadError }}</p>
+    <div class="town-frame" :class="{ full }">
+      <div ref="town" class="town" tabindex="0" role="application" aria-label="Agent village. Walk with WASD or the arrow keys, press E to talk." @keydown="keydown" @keyup="keyup" @focusout="held.clear()" :style="{ aspectRatio: `${L.w} / ${L.h}` }">
+        <canvas ref="canvas" :width="L.w" :height="L.h" class="canvas" aria-hidden="true" @click="groundClick" />
+
+        <template v-for="s in signs" :key="s.key">
+          <button v-if="s.agent && s.object" type="button" class="spot" :style="boxStyle(s.object)" :aria-label="`Visit and talk to ${s.agent.label}`" :title="`Visit ${s.agent.label}`" @click="goTalk(s.agent)" />
+          <span class="plaque" :style="signStyle(s)" aria-hidden="true">
+            {{ s.label }}<small v-if="s.sub" :style="{ fontSize: `max(8px, ${u(16)})` }">{{ s.sub }}</small>
+          </span>
+        </template>
+
+        <div class="figure me" :style="{ left: pct(myPos.x, L.w), top: pct(myPos.y, L.h), zIndex: 30 }">
+          <span class="tag you" :style="{ fontSize: `max(9px, ${u(18)})` }">You</span>
+        </div>
+        <button v-if="nearby && live[nearby.label]" type="button" class="talk" :style="{ left: pct(live[nearby.label].x, L.w), top: pct(live[nearby.label].y - 88, L.h), fontSize: `max(10px, ${u(20)})` }" @click="goTalk(nearby)">
+          Talk to {{ nearby.label }} (E)
+        </button>
+
+        <div
+          v-for="f in figures"
+          :key="f.agent.id"
+          class="figure"
+          :style="{ left: pct(f.x, L.w), top: pct(f.y, L.h), zIndex: f.phase === 'working' || f.phase === 'waiting' ? 20 : 10 }"
+          :title="f.text ? `${f.agent.label}: ${f.text}` : f.agent.label"
+        >
+          <span v-if="f.phase !== 'idle' && BADGE[f.phase]" class="badge" :class="BADGE[f.phase]!.cls" :style="{ fontSize: `max(8px, ${u(17)})` }" aria-hidden="true">{{ BADGE[f.phase]!.glyph }}</span>
+          <button type="button" class="tag" :style="{ fontSize: `max(9px, ${u(18)})` }" :aria-label="`Talk to ${f.agent.label}`" @click="goTalk(f.agent)">{{ f.agent.label }}</button>
+          <!-- near the bottom edge the bubble goes above the agent's head instead -->
+          <span v-if="f.text" class="bubble" :class="{ above: f.y > L.h - 130 }" :style="{ fontSize: `max(10px, ${u(20)})`, width: u(300) }">{{ f.text }}</span>
+        </div>
+      </div>
+    </div>
+    <p v-if="!full" class="mt-2 text-xs text-text-secondary">Agents walk to the Library to read, the Workshop to write, the Control mill to run commands, the Gate to check sites, and the Town Hall when they need your approval. Move your villager with WASD, the arrow keys or a click, then press E to talk. Clicking an agent or their house walks you there. Teammates walk over to each other to talk. Agents with nothing to do take a stroll, and stop when you come near.</p>
+    <p class="sr-only" role="status" aria-live="polite">{{ summary }}</p>
+  </div>
+  </Teleport>
+</template>
+
+<style scoped>
+.town-frame {
+  container-type: inline-size;
+}
+/* as large as the window allows, keeping the village's shape */
+.town-frame.full {
+  width: min(100%, calc((100vh - 120px) * 1.5));
+  margin: 0 auto;
+}
+.size-button {
+  flex-shrink: 0;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.town {
+  --u: calc(100cqw / 1536);
+  position: relative;
+  width: 100%;
+  overflow: hidden;
+  border-radius: 8px;
+  background: #44763a;
+}
+.canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.spot {
+  position: absolute;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+.spot:hover,
+.spot:focus-visible {
+  outline: 2px solid rgba(255, 226, 122, 0.9);
+  border-radius: 6px;
+}
+.plaque {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  transform: translateX(-50%);
+  padding: 1px 5px 2px;
+  border: 1px solid #8a6a3e;
+  border-radius: 3px;
+  background: #3b2a1a;
+  color: #f3e6c4;
+  font-weight: 700;
+  line-height: 1.15;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.plaque small {
+  font-weight: 500;
+  color: #cdb88a;
+}
+.tag.you {
+  background: #b4e04a;
+  color: #16210a;
+  font-weight: 700;
+  cursor: default;
+}
+.talk {
+  position: absolute;
+  z-index: 50;
+  transform: translate(-50%, -100%);
+  padding: 2px 8px;
+  border: 1px solid #16210a;
+  border-radius: 999px;
+  background: #b4e04a;
+  color: #16210a;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.town:focus-visible {
+  outline: 2px solid #b4e04a;
+}
+.figure {
+  position: absolute;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  pointer-events: none;
+}
+.badge {
+  position: absolute;
+  top: calc(var(--u) * -92);
+  left: calc(50% + var(--u) * 10);
+  display: grid;
+  place-items: center;
+  min-width: calc(var(--u) * 26);
+  height: calc(var(--u) * 26);
+  padding: 0 2px;
+  border-radius: 9999px;
+  font-weight: 700;
+  line-height: 1;
+}
+.tag {
+  padding: 0 4px;
+  border: 0;
+  border-radius: 3px;
+  background: rgba(20, 14, 8, 0.78);
+  color: #f3e6c4;
+  line-height: 1.3;
+  white-space: nowrap;
+  cursor: pointer;
+  pointer-events: auto;
+}
+.bubble {
+  margin-top: 2px;
+  padding: 2px 5px;
+  border: 1px solid #8a6a3e;
+  border-radius: 4px;
+  background: #f3e6c4;
+  color: #2a1c0e;
+  text-align: center;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.bubble.above {
+  position: absolute;
+  bottom: calc(var(--u) * 96);
+}
+</style>

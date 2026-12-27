@@ -13,6 +13,7 @@ mod services;
 mod storage;
 mod sites;
 mod team;
+mod town_db;
 mod terminal;
 mod tls;
 mod webserver;
@@ -64,6 +65,11 @@ fn team_set_key(key: String, state: tauri::State<AppState>) -> Result<(), team::
 }
 
 #[tauri::command]
+fn team_list_folder(path: String, state: tauri::State<AppState>) -> Result<String, team::TeamError> {
+    team::list_folder(&state.paths, &path)
+}
+
+#[tauri::command]
 fn team_list_dir(root: String, path: String) -> Result<String, team::TeamError> {
     team::list_dir(&root, &path)
 }
@@ -90,6 +96,41 @@ async fn team_http_probe(url: String, method: String, state: tauri::State<'_, Ap
 }
 
 /// Command: the UI tells us whether closing the window should hide it instead of quitting.
+#[tauri::command]
+fn town_load(state: tauri::State<AppState>) -> Result<serde_json::Value, String> {
+    town_db::load(&state.paths)
+}
+
+#[tauri::command]
+fn town_add_message(agent: String, sender: String, text: String, state: tauri::State<AppState>) -> Result<(), String> {
+    town_db::add_message(&state.paths, &agent, &sender, &text)
+}
+
+#[tauri::command]
+fn town_save_agent(agent: String, history: serde_json::Value, state: tauri::State<AppState>) -> Result<(), String> {
+    town_db::save_agent(&state.paths, &agent, &history)
+}
+
+#[tauri::command]
+fn town_clear_chat(agent: String, state: tauri::State<AppState>) -> Result<(), String> {
+    town_db::clear_chat(&state.paths, &agent)
+}
+
+#[tauri::command]
+fn town_save_task(id: String, status: String, data: serde_json::Value, state: tauri::State<AppState>) -> Result<(), String> {
+    town_db::save_task(&state.paths, &id, &status, &data)
+}
+
+#[tauri::command]
+fn town_add_memory(agent: String, task: String, summary: String, state: tauri::State<AppState>) -> Result<(), String> {
+    town_db::add_memory(&state.paths, &agent, &task, &summary)
+}
+
+#[tauri::command]
+fn town_add_event(agent: String, kind: String, detail: String, state: tauri::State<AppState>) -> Result<(), String> {
+    town_db::add_event(&state.paths, &agent, &kind, &detail)
+}
+
 #[tauri::command]
 fn set_close_to_tray(enabled: bool, state: tauri::State<AppState>) {
     state.close_to_tray.store(enabled, Ordering::Relaxed);
@@ -851,10 +892,18 @@ pub fn run() {
             team_key_is_set,
             team_set_key,
             team_list_dir,
+            team_list_folder,
             team_read_file,
             team_write_file,
             team_run_cmd,
-            team_http_probe
+            team_http_probe,
+            town_load,
+            town_add_message,
+            town_save_agent,
+            town_clear_chat,
+            town_save_task,
+            town_add_memory,
+            town_add_event
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

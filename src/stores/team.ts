@@ -1,19 +1,33 @@
 import { defineStore } from "pinia";
-import { ref, watch } from "vue";
+import { ref, shallowRef, watch } from "vue";
 import { commands, toMessage } from "../services/tauri/commands";
 import { useActivityStore } from "./activity";
+import { APP_ACTIONS, APP_CONTEXT, APP_HELP, runAppAction } from "./teamApp";
 import { DEFAULT_PROMPTS } from "./teamPrompts";
 
 const KEY = "serverapp.agents";
-const MAX_ROUNDS = 12;
+const DEFAULT_STEP_ROUNDS = 40;
+const DEFAULT_TASK_ROUNDS = 150;
+/** Same action this many times in a row, or this many errors in a row, means the agent is stuck. */
+const STALL_REPEATS = 3;
+const STALL_ERRORS = 4;
 const MAX_OUT = 6000;
+/** An agent may start this many helpers per step, each with its own short round budget. */
+const MAX_HELPERS = 4;
+/** Teamwork limits, so agents cannot talk in circles. */
+const MAX_QUESTIONS = 3; // per step or chat message
+const MAX_SENDBACKS = 2; // per task
+const ANSWER_ROUNDS = 6;
+/** How long a reply stays up in town, so you can read it. */
+const SPEECH_MS = 4000;
+const HELPER_ROUNDS = 20;
 
 export type Provider = "ollama" | "openrouter";
 export interface ModelRef {
   provider: Provider;
   model: string;
 }
-export type Tool = "list_dir" | "read_file" | "write_file" | "run_cmd" | "http_probe";
+export type Tool = "list_dir" | "read_file" | "write_file" | "run_cmd" | "http_probe" | "serverapp";
 export type AgentId = string;
 export const ALL_TOOLS: { id: Tool; label: string; hint: string }[] = [
   { id: "list_dir", label: "List folders", hint: "See what files exist" },
@@ -21,6 +35,7 @@ export const ALL_TOOLS: { id: Tool; label: string; hint: string }[] = [
   { id: "write_file", label: "Write files", hint: "Create or change files (asks first)" },
   { id: "run_cmd", label: "Run commands", hint: "Run shell commands (always asks first)" },
   { id: "http_probe", label: "Probe localhost", hint: "GET requests to localhost and your sites" },
+  { id: "serverapp", label: "Use ServerApp", hint: "See services and sites, read logs, start and run them (asks first)" },
 ];
 const BUILT_IN = ["lead", "frontend", "backend", "devops", "testing", "security"];
 
@@ -36,14 +51,19 @@ export interface AgentDef {
   tools: Tool[];
   /** Created by the user (can be deleted and fully edited), as opposed to the six built-in positions. */
   custom?: boolean;
+  /** Set on a short-lived helper: the agent that started it, and whose avatar it borrows. */
+  helperOf?: AgentId;
+  look?: AgentId;
+  /** Set while a teammate has asked this agent something, or sent work back to it. */
+  consulted?: "answer" | "fix";
 }
 
 const LOCAL: ModelRef = { provider: "ollama", model: "qwen2.5-coder:7b" };
 const CLOUD: ModelRef = { provider: "openrouter", model: "openrouter/free" };
-const FILE_TOOLS: Tool[] = ["list_dir", "read_file", "write_file", "run_cmd"];
+const FILE_TOOLS: Tool[] = ["list_dir", "read_file", "write_file", "run_cmd", "serverapp"];
 
 export const DEFAULT_AGENTS: AgentDef[] = [
-  { id: "lead", prompt: DEFAULT_PROMPTS.lead, label: "Lead", role: "Project lead. Breaks a request into steps and assigns each to the right specialist.", primary: LOCAL, fallback: CLOUD, tools: [] },
+  { id: "lead", prompt: DEFAULT_PROMPTS.lead, label: "Lead", role: "Project lead. Breaks a request into steps and assigns each to the right specialist.", primary: LOCAL, fallback: CLOUD, tools: ["list_dir", "read_file", "serverapp"] },
   { id: "frontend", prompt: DEFAULT_PROMPTS.frontend, label: "Frontend", role: "Front-end developer: HTML, CSS, JavaScript/TypeScript, Vue/React, accessibility, responsive UI.", primary: LOCAL, fallback: CLOUD, tools: FILE_TOOLS },
   { id: "backend", prompt: DEFAULT_PROMPTS.backend, label: "Backend", role: "Back-end developer: APIs, databases, auth, PHP/Laravel, Node, Python, validation and error handling.", primary: LOCAL, fallback: CLOUD, tools: FILE_TOOLS },
   { id: "devops", prompt: DEFAULT_PROMPTS.devops, label: "DevOps", role: "DevOps engineer: Docker, Nginx, CI/CD (GitHub Actions), deployment scripts, environment config, backups.", primary: LOCAL, fallback: CLOUD, tools: FILE_TOOLS },
@@ -59,6 +79,12 @@ export const DEFAULT_AGENTS: AgentDef[] = [
   },
 ];
 
+/** Only the Lead may look around the computer to find a project. */
+const LEAD_HELP = [
+  '{"action":"list_folder","path":"D:\\\\projects"}  (any folder on this PC, names only; "" lists the drives and the user\'s sites)',
+  '{"action":"open_project","path":"D:\\\\projects\\\\my-app"}  (makes that folder the project the team works in; asks the user first)',
+].join("\n");
+
 const OLD_DEFAULTS = ["qwen/qwen-2.5-coder-32b-instruct", "deepseek/deepseek-chat"];
 
 const TOOL_HELP: Record<Tool, string> = {
@@ -67,22 +93,29 @@ const TOOL_HELP: Record<Tool, string> = {
   write_file: '{"action":"write_file","path":"src/index.html","content":"...full file..."}',
   run_cmd: '{"action":"run_cmd","command":"npm test"}',
   http_probe: '{"action":"http_probe","url":"http://localhost:8000/","method":"GET"}',
+  serverapp: APP_HELP,
 };
 
+export interface ChatLine {
+  from: "you" | "agent" | "team" | "error";
+  text: string;
+}
 export interface LogEntry {
   id: number;
   kind: "plan" | "step" | "tool" | "result" | "summary" | "note" | "error";
   agent?: string;
   text: string;
 }
-export type Phase = "queued" | "working" | "waiting" | "done" | "error";
+export type Phase = "queued" | "working" | "waiting" | "paused" | "done" | "error";
 export interface AgentNote {
   phase: Phase;
   text: string;
   since: number;
+  /** What it is doing right now: "think" while a model answers, otherwise the tool in use. The town uses it to pick a place. */
+  act?: string;
 }
 export interface Approval {
-  kind: "write_file" | "run_cmd";
+  kind: "write_file" | "run_cmd" | "open_project" | "serverapp";
   agent: string;
   detail: string;
 }
@@ -115,7 +148,36 @@ export function extractJson(text: string): Record<string, unknown> | undefined {
   return undefined;
 }
 
-function load(): { agents: AgentDef[]; root: string; autoWrites: boolean } {
+/** Show a JSON value the way a person would write it. */
+function readable(v: unknown, indent = ""): string {
+  if (Array.isArray(v)) return v.map((x) => `${indent}- ${readable(x, `${indent}  `).trimStart()}`).join("\n");
+  if (v && typeof v === "object")
+    return Object.entries(v)
+      .map(([k, x]) => `${indent}${k.replace(/_/g, " ")}:${x && typeof x === "object" ? `\n${readable(x, `${indent}  `)}` : ` ${String(x)}`}`)
+      .join("\n");
+  return `${indent}${String(v ?? "")}`;
+}
+
+/** Small models often answer a chat with their own JSON shape. Pull out what they meant to say. */
+export function chatText(reply: string): string {
+  const whole = reply.trim().replace(/^```(?:json)?\s*|\s*```$/g, "");
+  if (!whole.startsWith("{")) return reply.trim();
+  const obj = extractJson(whole);
+  if (!obj) {
+    // cut off or malformed: still try to find the sentence inside
+    const found = /"(?:summary|reply|response|message|answer)"\s*:\s*"((?:[^"\\]|\\.)*)/.exec(whole)?.[1];
+    if (found === undefined) return whole;
+    try {
+      return JSON.parse(`"${found}"`) as string;
+    } catch {
+      return found;
+    }
+  }
+  const main = ["summary", "reply", "response", "message", "answer", "content", "text"].find((k) => typeof obj[k] === "string" && obj[k]);
+  return main ? (obj[main] as string) : readable(obj);
+}
+
+function load(): { agents: AgentDef[]; root: string; autoWrites: boolean; autoApp: boolean; talkModel: string; stepRounds: number; taskRounds: number } {
   try {
     const saved = JSON.parse(localStorage.getItem(KEY) ?? "{}");
     const agents = DEFAULT_AGENTS.map((d) => {
@@ -124,7 +186,7 @@ function load(): { agents: AgentDef[]; root: string; autoWrites: boolean } {
         !!m && (m.provider === "ollama" || m.provider === "openrouter") && /^[A-Za-z0-9._:/-]{1,128}$/.test(m.model ?? "");
       // Earlier versions defaulted OpenRouter to paid models; move those saved defaults to the free router.
       const fix = (m: ModelRef): ModelRef => (m.provider === "openrouter" && OLD_DEFAULTS.includes(m.model) ? { ...m, model: "openrouter/free" } : m);
-      return { ...d, prompt: typeof s?.prompt === "string" && s.prompt.trim() ? s.prompt : d.prompt, primary: ok(s?.primary) ? fix(s.primary) : d.primary, fallback: ok(s?.fallback) ? fix(s.fallback) : d.fallback };
+      return { ...d, prompt: typeof s?.prompt === "string" && s.prompt.trim() && !(d.id === "lead" && s.prompt.includes("never more than 6")) ? s.prompt : d.prompt, primary: ok(s?.primary) ? fix(s.primary) : d.primary, fallback: ok(s?.fallback) ? fix(s.fallback) : d.fallback };
     });
     const okTool = (t: unknown): t is Tool => ALL_TOOLS.some((x) => x.id === t);
     const okModel = (m: ModelRef | undefined): m is ModelRef =>
@@ -134,9 +196,18 @@ function load(): { agents: AgentDef[]; root: string; autoWrites: boolean } {
       if (typeof c.label !== "string" || typeof c.prompt !== "string" || !okModel(c.primary) || !okModel(c.fallback)) continue;
       agents.push({ id: c.id, label: c.label.slice(0, 40), role: String(c.role ?? "").slice(0, 200), prompt: c.prompt, primary: c.primary, fallback: c.fallback, tools: (Array.isArray(c.tools) ? c.tools : []).filter(okTool), custom: true });
     }
-    return { agents, root: typeof saved.root === "string" ? saved.root : "", autoWrites: saved.autoWrites === true };
+    const int = (v: unknown, lo: number, hi: number, d: number) => (Number.isInteger(v) && (v as number) >= lo && (v as number) <= hi ? (v as number) : d);
+    return {
+      agents,
+      root: typeof saved.root === "string" ? saved.root : "",
+      autoWrites: saved.autoWrites === true,
+      autoApp: saved.autoApp === true,
+      talkModel: typeof saved.talkModel === "string" && /^[A-Za-z0-9._:/-]{0,128}$/.test(saved.talkModel) ? saved.talkModel : "",
+      stepRounds: int(saved.stepRounds, 5, 200, DEFAULT_STEP_ROUNDS),
+      taskRounds: int(saved.taskRounds, 10, 1000, DEFAULT_TASK_ROUNDS),
+    };
   } catch {
-    return { agents: DEFAULT_AGENTS.map((d) => ({ ...d })), root: "", autoWrites: false };
+    return { agents: DEFAULT_AGENTS.map((d) => ({ ...d })), root: "", autoWrites: false, autoApp: false, talkModel: "", stepRounds: DEFAULT_STEP_ROUNDS, taskRounds: DEFAULT_TASK_ROUNDS };
   }
 }
 
@@ -145,7 +216,17 @@ export const useTeamStore = defineStore("team", () => {
   const agents = ref<AgentDef[]>(initial.agents);
   const root = ref(initial.root);
   const autoWrites = ref(initial.autoWrites);
+  /** Let agents start, stop and add things in ServerApp without asking each time. */
+  const autoApp = ref(initial.autoApp);
+  /** A local Ollama model for teammates answering each other. Empty: each agent uses its own models. */
+  const talkModel = ref(initial.talkModel);
+  /** Who is walking over to whom, so the town can show it. */
+  const visit = shallowRef<{ who: string; to: string } | undefined>();
+  let sendBacks = 0;
   const keySet = ref(false);
+  /** Safety limits. An agent normally stops on its own; these only catch runaways. */
+  const maxStepRounds = ref(initial.stepRounds);
+  const maxTaskRounds = ref(initial.taskRounds);
 
   const log = ref<LogEntry[]>([]);
   const running = ref(false);
@@ -154,12 +235,12 @@ export const useTeamStore = defineStore("team", () => {
   const status = ref<{ agent: string; text: string; since: number } | undefined>();
   /** What each agent is doing, by name, so its card can show it. Kept after the run to show how it ended. */
   const notes = ref<Record<string, AgentNote>>({});
-  function note(agent: string, phase: Phase, text: string) {
-    notes.value = { ...notes.value, [agent]: { phase, text, since: Date.now() } };
+  function note(agent: string, phase: Phase, text: string, act?: string) {
+    notes.value = { ...notes.value, [agent]: { phase, text, since: Date.now(), act } };
   }
-  function setStatus(agent: string, text: string, phase: Phase = "working") {
+  function setStatus(agent: string, text: string, phase: Phase = "working", act?: string) {
     status.value = { agent, text, since: Date.now() };
-    note(agent, phase, text);
+    note(agent, phase, text, act);
   }
   let resolveApproval: ((ok: boolean) => void) | undefined;
   let cancelled = false;
@@ -168,12 +249,12 @@ export const useTeamStore = defineStore("team", () => {
   const activity = useActivityStore();
 
   watch(
-    [agents, root, autoWrites],
+    [agents, root, autoWrites, autoApp, talkModel, maxStepRounds, maxTaskRounds],
     () => {
       try {
         const models = Object.fromEntries(agents.value.map((a) => [a.id, { primary: a.primary, fallback: a.fallback, prompt: a.prompt }]));
         const custom = agents.value.filter((a) => a.custom);
-        localStorage.setItem(KEY, JSON.stringify({ models, custom, root: root.value, autoWrites: autoWrites.value }));
+        localStorage.setItem(KEY, JSON.stringify({ models, custom, root: root.value, autoWrites: autoWrites.value, autoApp: autoApp.value, talkModel: talkModel.value, stepRounds: maxStepRounds.value, taskRounds: maxTaskRounds.value }));
       } catch {
         /* a convenience only */
       }
@@ -250,7 +331,8 @@ export const useTeamStore = defineStore("team", () => {
     approval.value = undefined;
   }
   function askApproval(a: Approval): Promise<boolean> {
-    setStatus(a.agent, `Waiting for your approval: ${a.kind === "write_file" ? "write" : "run"} ${a.detail}`, "waiting");
+    const verb = { write_file: "write", run_cmd: "run", open_project: "work in", serverapp: "use ServerApp to" }[a.kind];
+    setStatus(a.agent, `Waiting for your approval: ${verb} ${a.detail}`, "waiting", a.kind);
     return new Promise((resolve) => {
       approval.value = a;
       resolveApproval = resolve;
@@ -267,7 +349,7 @@ export const useTeamStore = defineStore("team", () => {
     for (const target of [agent.primary, agent.fallback]) {
       if (cancelled) throw new Error("Stopped");
       const where = target.provider === "ollama" ? "Ollama (local)" : "OpenRouter";
-      setStatus(agent.label, `Thinking with ${target.model} on ${where}${target === agent.fallback ? " (backup)" : ""}`);
+      setStatus(agent.label, `Thinking with ${target.model} on ${where}${target === agent.fallback ? " (backup)" : ""}`, "working", "think");
       try {
         const reply = await commands.teamChat(target.provider, target.model, messages);
         if (target === agent.fallback) add("note", `Answered by backup model ${target.model} on ${where}`, agent.label);
@@ -285,13 +367,25 @@ export const useTeamStore = defineStore("team", () => {
     const kind = String(act.action);
     const path = String(act.path ?? ".");
     const dir = root.value;
-    setStatus(agent.label, kind === "run_cmd" ? `Running command: ${String(act.command ?? "")}` : `${kind.replace("_", " ")} ${path}`);
+    setStatus(agent.label, kind === "run_cmd" ? `Running command: ${String(act.command ?? "")}` : `${kind.replace("_", " ")} ${path}`, "working", kind);
     try {
       switch (kind) {
         case "list_dir":
           return await commands.teamListDir(dir, path);
         case "read_file":
-          return await commands.teamReadFile(dir, path);
+          try {
+            return await commands.teamReadFile(dir, path);
+          } catch (e) {
+            // Show what is really there, so the agent stops guessing file names.
+            const parent = /[\\/]/.test(path) ? path.replace(/[\\/][^\\/]*$/, "") || "." : ".";
+            let hint: string;
+            try {
+              hint = `\nFiles in ${parent}:\n${await commands.teamListDir(dir, parent)}`;
+            } catch {
+              hint = `\nThe folder ${parent} does not exist either. Use list_dir on "." to see the project.`;
+            }
+            return `ERROR: ${toMessage(e)}${hint}`;
+          }
         case "write_file": {
           const content = String(act.content ?? "");
           if (!autoWrites.value && !(await askApproval({ kind: "write_file", agent: agent.label, detail: `${path} (${content.length} characters)` }))) return "DENIED by user";
@@ -312,37 +406,256 @@ export const useTeamStore = defineStore("team", () => {
     }
   }
 
-  async function runAgent(agent: AgentDef, task: string, context: string): Promise<string> {
+  async function browseTool(agent: AgentDef, kind: string, path: string): Promise<string> {
+    setStatus(agent.label, kind === "list_folder" ? `Looking in ${path || "this PC"}` : `Opening ${path}`, "working", "list_dir");
+    try {
+      const listing = await commands.teamListFolder(path);
+      if (kind === "list_folder") return listing;
+      if (!path || /^[a-z]:[\\/]*$/i.test(path)) return "ERROR: choose a project folder, not a whole drive";
+      if (!(await askApproval({ kind: "open_project", agent: agent.label, detail: path }))) return "DENIED by user";
+      root.value = path;
+      return `The project folder is now ${path}. list_dir and read_file paths are relative to it. Its contents:\n${listing}`;
+    } catch (e) {
+      return `ERROR: ${toMessage(e)}`;
+    }
+  }
+
+  interface Msg {
+    role: string;
+    content: string;
+  }
+  type StepOutcome = { done: true; summary: string } | { done: false; reason: string };
+
+  /** Everything needed to carry on a step that stopped at a limit. */
+  interface Resume {
+    steps: { agent: AgentId; task: string }[];
+    index: number;
+    earlier: string;
+    msgs: Msg[];
+  }
+  const resume = shallowRef<Resume | undefined>();
+  let taskRounds = 0;
+
+  /** Keep long runs small: old tool results and file contents are shortened, the newest messages stay whole. */
+  function compact(msgs: Msg[]) {
+    const KEEP_WHOLE = 6;
+    for (let i = 2; i < msgs.length - KEEP_WHOLE; i++) {
+      const m = msgs[i];
+      if (m.role === "assistant") {
+        const act = extractJson(m.content);
+        if (act && typeof act.content === "string" && act.content.length > 300) {
+          m.content = JSON.stringify({ ...act, content: "(omitted: already written)" });
+        }
+      } else if (m.content.length > 400) {
+        m.content = `${m.content.slice(0, 300)}\n…(older output shortened)`;
+      }
+    }
+  }
+
+  /** Helpers that are working right now (at most one: they run one at a time). */
+  const helpers = shallowRef<AgentDef[]>([]);
+
+  /** Start a helper for one small job and hand its report back to the agent that asked. */
+  async function delegate(parent: AgentDef, act: Record<string, unknown>, used: number): Promise<string> {
+    const task = String(act.task ?? "").trim();
+    if (!task) return 'ERROR: delegate needs a "task"';
+    if (used >= MAX_HELPERS) return `ERROR: you already used ${MAX_HELPERS} helpers. Do the rest yourself.`;
+    const to = String(act.to ?? "").trim().toLowerCase();
+    const base = to ? agents.value.find((a) => a.id !== "lead" && (a.id === to || a.label.toLowerCase() === to)) : parent;
+    if (!base) return `ERROR: there is no specialist called '${to}'`;
+    // a helper never gets more access than the agent that asked for it
+    const tools = base.tools.filter((t) => parent.tools.includes(t));
+    const helper: AgentDef = { ...base, id: `${parent.id}-helper`, label: `${parent.label} helper`, tools, helperOf: parent.id, look: base.id };
+    add("note", `Started a helper${base === parent ? "" : ` (${base.label})`}: ${task}`, parent.label);
+    note(parent.label, "working", `Waiting for a helper: ${task}`);
+    helpers.value = [helper];
+    try {
+      const { outcome } = await runAgent(helper, task, "");
+      if (!outcome.done) return `HELPER STOPPED: ${outcome.reason}`;
+      add("summary", outcome.summary, helper.label);
+      return `HELPER DONE:\n${outcome.summary}`;
+    } catch (e) {
+      if (cancelled) throw e;
+      return `ERROR: the helper failed: ${toMessage(e)}`;
+    } finally {
+      helpers.value = [];
+      const rest = { ...notes.value };
+      delete rest[helper.label];
+      notes.value = rest;
+      setStatus(parent.label, "Reading the helper's report");
+    }
+  }
+
+  /** Ask a teammate something, or send work back to them. The asker walks over and both chats keep it. */
+  async function consult(asker: AgentDef, act: Record<string, unknown>, asked: number): Promise<string> {
+    const fix = act.action === "send_back";
+    const text = String((fix ? act.problem : act.question) ?? "").trim();
+    const to = String(act.to ?? "").trim().toLowerCase();
+    const mate = agents.value.find((a) => a.id !== asker.id && (a.id === to || a.label.toLowerCase() === to));
+    if (!mate || (fix && mate.id === "lead")) return `ERROR: there is no teammate called '${to}' you can send this to`;
+    if (!text) return `ERROR: ${String(act.action)} needs "${fix ? "problem" : "question"}"`;
+    if (fix && sendBacks >= MAX_SENDBACKS) return `ERROR: work was already sent back ${MAX_SENDBACKS} times. Finish and report what is still wrong.`;
+    if (!fix && asked >= MAX_QUESTIONS) return `ERROR: you already asked ${MAX_QUESTIONS} questions. Carry on with what you know.`;
+    if (fix) sendBacks++;
+
+    const exchange = (line: string) => {
+      say(asker.id, "team", line);
+      say(mate.id, "team", line);
+    };
+    const before = notes.value[mate.label];
+    exchange(`${asker.label} → ${mate.label}: ${text}`);
+    visit.value = { who: asker.label, to: mate.label };
+    note(asker.label, "working", `${mate.label}, ${text}`, "visit");
+
+    const talk = !fix && talkModel.value.trim();
+    const teammate: AgentDef = {
+      ...mate,
+      consulted: fix ? "fix" : "answer",
+      // answering only needs to look; fixing uses the teammate's own tools, with the usual approvals
+      tools: fix ? mate.tools : mate.tools.filter((t) => t === "list_dir" || t === "read_file"),
+      primary: talk ? { provider: "ollama", model: talk } : mate.primary,
+    };
+    try {
+      const request = fix ? `${asker.label} checked the work and sends it back to you: ${text}\nFix it.` : `${asker.label} asks you: ${text}`;
+      const { outcome } = await runAgent(teammate, request, memory.length ? `Recent work by the team:\n${recall(8)}` : "");
+      const reply = outcome.done ? outcome.summary || "(no answer)" : `I had to stop. ${outcome.reason}`;
+      exchange(`${mate.label} → ${asker.label}: ${reply}`);
+      if (fix && outcome.done) remember(mate.id, `fix for ${asker.label}: ${text}`, reply);
+      note(mate.label, "working", reply, "say");
+      await new Promise((r) => setTimeout(r, SPEECH_MS));
+      return outcome.done ? `ANSWER from ${mate.label}:\n${reply}` : `TEAMMATE STOPPED: ${outcome.reason}`;
+    } catch (e) {
+      if (cancelled) throw e;
+      return `ERROR: ${mate.label} could not answer: ${toMessage(e)}`;
+    } finally {
+      visit.value = undefined;
+      const rest = { ...notes.value };
+      if (before) rest[mate.label] = before;
+      else delete rest[mate.label];
+      notes.value = rest;
+      setStatus(asker.label, `Back from talking with ${mate.label}`);
+    }
+  }
+
+  async function runAgent(agent: AgentDef, task: string, context: string, prior?: Msg[], chat = false, checkpoint?: (msgs: Msg[]) => void): Promise<{ outcome: StepOutcome; msgs: Msg[] }> {
+    const canDelegate = !agent.helperOf && !agent.consulted && agent.tools.length > 0;
+    const isLead = agent.id === "lead";
+    const others = agents.value.filter((a) => a.id !== "lead").map((a) => a.id);
     const system =
-      `You are the ${agent.label} agent.\n${agent.prompt.trim()}\n\n` +
-      "Work only inside the project folder. Reply with EXACTLY ONE JSON object per turn, no prose.\nAvailable actions:\n" +
+      `You are the ${agent.label} agent.\n${agent.prompt.trim()}\n\n${APP_CONTEXT}\n` +
+      `Project folder: ${root.value || "none yet"}.\n` +
+      "Read and change files only inside the project folder. Reply with EXACTLY ONE JSON object per turn, no prose.\nAvailable actions:\n" +
       agent.tools.map((t) => TOOL_HELP[t]).join("\n") +
+      (isLead ? `\n${LEAD_HELP}` : "") +
+      (canDelegate ? '\n{"action":"delegate","task":"one small job, with every detail needed","to":"optional specialist"}' : "") +
       '\n{"action":"finish","summary":"what you did / found"}\n' +
-      "Read files before changing them. Write complete file contents. Finish when done.";
-    const msgs = [
+      (canDelegate
+        ? `delegate starts a helper that does that job and reports back. It knows only what you write in "task". "to" may be one of: ${others.join(", ")}. Use it for a separate lookup or side job, at most ${MAX_HELPERS} times.\n`
+        : "") +
+      (canDelegate
+        ? `You have teammates: ${agents.value.filter((a) => a.id !== agent.id).map((a) => a.id).join(", ")}. Talk to them like a team:\n` +
+          '{"action":"ask_teammate","to":"backend","question":"..."}  (when they know something you need)\n' +
+          '{"action":"send_back","to":"backend","problem":"what is wrong and where"}  (when their work has a bug; check it again afterwards)\n'
+        : "") +
+      (agent.consulted === "answer" ? "A teammate is asking you a question. Answer it in the summary of a finish action, in a few short sentences.\n" : "") +
+      (agent.consulted === "fix" ? "A teammate sent work back to you. Fix it, then finish with a short report of what you changed.\n" : "") +
+      (agent.helperOf ? "You are a helper: do only this job, then finish with a short report of what you found or changed.\n" : "") +
+      "Do not guess file names: list a folder before reading a path you have not seen. Work in small steps, " +
+      "and finish as soon as the task is done." +
+      (isLead ? " When the user names a project or folder, find it with list_folder yourself instead of asking for the full path, then open_project it before reading its files." : "") +
+      (chat && memory.length ? `\nRecent work by the team, oldest first:\n${recall(8)}` : "") +
+      (chat ? '\nYou are talking with the user face to face. Answer in the "summary" of a finish action, in plain friendly language. Use other actions only when you need them to answer or the user asks you to do something.' : "");
+    const msgs: Msg[] = prior ?? [
       { role: "system", content: system },
       { role: "user", content: `${context}\n\nTASK: ${task}`.trim() },
     ];
-    for (let round = 0; round < MAX_ROUNDS; round++) {
+    if (chat) msgs[0].content = system; // picks up prompt edits made between messages
+    else if (prior) msgs.push({ role: "user", content: "You were paused at a limit. Continue the task from where you left off, and finish when it is done." });
+    const turnStart = chat ? msgs.length : 0;
+    const paused = (reason: string) => ({ outcome: { done: false, reason } as StepOutcome, msgs });
+    let lastSig = "";
+    let repeats = 0;
+    let errorsInRow = 0;
+    const short = agent.consulted === "answer" ? ANSWER_ROUNDS : agent.helperOf || agent.consulted ? HELPER_ROUNDS : 0;
+    const limit = short ? Math.min(short, maxStepRounds.value) : maxStepRounds.value;
+    for (let round = 0; round < limit; round++) {
+      if (taskRounds >= maxTaskRounds.value) return paused(`Reached the limit of ${maxTaskRounds.value} rounds for this task.`);
+      taskRounds++;
+      compact(msgs);
       const reply = await ask(agent, msgs);
       msgs.push({ role: "assistant", content: reply });
       const act = extractJson(reply);
+      let sig: string;
+      let failed = false;
+      // small models often just talk back; in a chat that is a perfectly good answer
+      if ((chat || agent.consulted === "answer") && (!act || typeof act.action !== "string") && !reply.includes('"action"')) return { outcome: { done: true, summary: chatText(reply) }, msgs };
       if (!act || typeof act.action !== "string") {
+        sig = "invalid";
+        failed = true;
         msgs.push({ role: "user", content: "Reply with one valid JSON action object only." });
-        continue;
-      }
-      if (act.action === "finish") return String(act.summary ?? "");
-      if (!agent.tools.includes(act.action as Tool)) {
+      } else if (act.action === "finish") {
+        const summary = typeof act.summary === "object" && act.summary ? readable(act.summary) : String(act.summary ?? "");
+        return { outcome: { done: true, summary }, msgs };
+      } else if ((act.action === "ask_teammate" || act.action === "send_back") && canDelegate) {
+        const asked = msgs.slice(turnStart).filter((m) => m.content.startsWith("RESULT:\nANSWER from")).length;
+        const result = await consult(agent, act, asked);
+        if (cancelled) throw new Error("Stopped");
+        msgs.push({ role: "user", content: `RESULT:\n${result.slice(0, MAX_OUT)}` });
+        failed = !result.startsWith("ANSWER");
+        sig = `${act.action}|${String(act.to ?? "")}|${String(act.question ?? act.problem ?? "")}`;
+      } else if (act.action === "delegate" && canDelegate) {
+        const used = msgs.slice(turnStart).filter((m) => m.content.startsWith("RESULT:\nHELPER")).length;
+        const result = await delegate(agent, act, used);
+        if (cancelled) throw new Error("Stopped");
+        msgs.push({ role: "user", content: `RESULT:\n${result.slice(0, MAX_OUT)}` });
+        failed = !result.startsWith("HELPER DONE");
+        sig = `delegate|${String(act.to ?? "")}|${String(act.task ?? "")}`;
+      } else if (isLead && (act.action === "list_folder" || act.action === "open_project")) {
+        const path = String(act.path ?? "").trim();
+        add("tool", `${act.action} ${path}`, agent.label);
+        const result = await browseTool(agent, act.action, path);
+        msgs.push({ role: "user", content: `RESULT:\n${result.slice(0, MAX_OUT)}` });
+        failed = result.startsWith("ERROR") || result.startsWith("DENIED");
+        sig = `${act.action}|${path}`;
+        if (cancelled) throw new Error("Stopped");
+      } else if (APP_ACTIONS.has(act.action) && agent.tools.includes("serverapp")) {
+        const target = String(act.domain ?? act.id ?? act.name ?? "");
+        add("tool", `${act.action} ${target}`, agent.label);
+        setStatus(agent.label, `ServerApp: ${act.action.replace(/_/g, " ")} ${target}`, "working", "serverapp");
+        const result = await runAppAction(act, {
+          auto: autoApp.value,
+          ask: (detail) => askApproval({ kind: "serverapp", agent: agent.label, detail }),
+        });
+        add("result", result.slice(0, 600), agent.label);
+        msgs.push({ role: "user", content: `RESULT:\n${result.slice(0, MAX_OUT)}` });
+        failed = result.startsWith("ERROR") || result.startsWith("DENIED");
+        sig = `${act.action}|${target}|${result.slice(0, 60)}`;
+        if (cancelled) throw new Error("Stopped");
+      } else if (!agent.tools.includes(act.action as Tool)) {
+        sig = `blocked:${act.action}`;
+        failed = true;
         msgs.push({ role: "user", content: `RESULT:\nAction '${act.action}' is not allowed. Allowed: ${agent.tools.join(", ")}` });
-        continue;
+      } else {
+        add("tool", `${act.action} ${String(act.path ?? act.command ?? act.url ?? "")}`, agent.label);
+        if (act.action === "write_file" || act.action === "run_cmd") {
+          const detail = String(act.path ?? act.command ?? "");
+          persist(() => commands.townAddEvent(agent.id, String(act.action), detail));
+        }
+        const result = await runTool(agent, act);
+        add("result", result.slice(0, 600), agent.label);
+        msgs.push({ role: "user", content: `RESULT:\n${result.slice(0, MAX_OUT)}` });
+        failed = result.startsWith("ERROR") || result.startsWith("DENIED");
+        sig = `${act.action}|${String(act.path ?? act.command ?? act.url ?? "")}|${result.slice(0, 60)}`;
+        if (cancelled) throw new Error("Stopped");
       }
-      add("tool", `${act.action} ${String(act.path ?? act.command ?? act.url ?? "")}`, agent.label);
-      const result = await runTool(agent, act);
-      add("result", result.slice(0, 600), agent.label);
-      msgs.push({ role: "user", content: `RESULT:\n${result.slice(0, MAX_OUT)}` });
-      if (cancelled) throw new Error("Stopped");
+      repeats = sig === lastSig ? repeats + 1 : 1;
+      lastSig = sig;
+      errorsInRow = failed ? errorsInRow + 1 : 0;
+      checkpoint?.(msgs);
+      if (repeats >= STALL_REPEATS) return paused(`Stuck: it repeated the same action ${STALL_REPEATS} times in a row.`);
+      if (errorsInRow >= STALL_ERRORS) return paused(`Stuck: ${STALL_ERRORS} failed actions in a row.`);
     }
-    return "(stopped: step limit reached)";
+    return paused(`Reached ${limit} rounds in this step.`);
   }
 
   async function plan(request: string): Promise<{ agent: AgentId; task: string }[]> {
@@ -356,23 +669,76 @@ export const useTeamStore = defineStore("team", () => {
     }
     const prompt =
       "Split the request into ordered steps and assign each to one specialist.\n" +
-      `Specialists:\n${JSON.stringify(specialists, null, 1)}\nProject files:\n${listing}\n\nRequest: ${request}\n\n` +
-      'Reply with JSON only: {"steps":[{"agent":"frontend","task":"..."}]}. Max 6 steps. Put security review last when code changed.';
+      `${APP_CONTEXT}\nSpecialists:\n${JSON.stringify(specialists, null, 1)}\nProject files:\n${listing}\n${memory.length ? `Work already done:\n${recall(10)}\n` : ""}\nRequest: ${request}\n\n` +
+      'Reply with JSON only: {"steps":[{"agent":"frontend","task":"..."}]}. Max 12 steps: use 1 to 4 for a small change, and split a large feature into focused steps that one specialist can finish. Put testing and then security review last when code changed.';
     const data = extractJson(await ask(lead, [{ role: "system", content: lead.prompt.trim() }, { role: "user", content: prompt }]));
     const steps = (Array.isArray(data?.steps) ? data.steps : []) as { agent?: string; task?: string }[];
-    const valid = steps.filter((s): s is { agent: AgentId; task: string } => !!s.task && agents.value.some((a) => a.id === s.agent && a.id !== "lead")).slice(0, 6);
+    const valid = steps.filter((s): s is { agent: AgentId; task: string } => !!s.task && agents.value.some((a) => a.id === s.agent && a.id !== "lead")).slice(0, 12);
     return valid.length ? valid : [{ agent: "backend", task: request }];
+  }
+
+  /** Run the steps from `startIndex`. Returns false if a step paused at a limit (progress is kept for Continue). */
+  async function execute(steps: { agent: AgentId; task: string }[], startIndex: number, earlierIn: string, prior?: Msg[]): Promise<boolean> {
+    let earlier = earlierIn;
+    let carried = prior;
+    for (let i = startIndex; i < steps.length; i++) {
+      const agent = agents.value.find((a) => a.id === steps[i].agent)!;
+      add("step", `Step ${i + 1} of ${steps.length}: ${agent.label} — ${steps[i].task}${carried ? " (continuing)" : ""}`, agent.label);
+      setStatus(agent.label, carried ? "Continuing" : "Starting");
+      const at = (msgs: Msg[]): Resume => ({ steps, index: i, earlier, msgs });
+      const { outcome, msgs } = await runAgent(agent, steps[i].task, earlier ? `Earlier steps:\n${earlier}` : "", carried, false, (m) => saveTask("running", at(m)));
+      carried = undefined;
+      if (!outcome.done) {
+        resume.value = at(msgs);
+        saveTask("paused", resume.value, outcome.reason);
+        add("error", `Paused: ${outcome.reason} Press Continue to resume, or change the limits below.`, agent.label);
+        note(agent.label, "paused", `${outcome.reason} Press Continue to resume.`);
+        return false;
+      }
+      add("summary", outcome.summary, agent.label);
+      remember(agent.id, steps[i].task, outcome.summary);
+      say(agent.id, "agent", `Report on "${steps[i].task}":\n${outcome.summary || "Finished"}`);
+      note(agent.label, "done", outcome.summary || "Finished");
+      earlier += `- ${agent.id}: ${outcome.summary}\n`;
+      if (steps.length > 1) add("plan", `Progress: ${i + 1} of ${steps.length} steps done`);
+    }
+    saveTask("done");
+    return true;
+  }
+
+  /** Shared setup and teardown for a run or a continued run. */
+  async function guarded(body: () => Promise<void>) {
+    cancelled = false;
+    running.value = true;
+    taskRounds = 0;
+    sendBacks = 0;
+    try {
+      await body();
+    } catch (e) {
+      add("error", toMessage(e));
+      // Show the failure on the card of the agent that was working.
+      const who = status.value?.agent;
+      if (who) note(who, "error", cancelled ? "Stopped" : toMessage(e));
+    } finally {
+      // Agents that never got their turn are not "queued" any more, unless the run can be continued.
+      if (!resume.value) notes.value = Object.fromEntries(Object.entries(notes.value).filter(([, n]) => n.phase !== "queued"));
+      running.value = false;
+      status.value = undefined;
+      decide(false);
+    }
   }
 
   /** `only` skips planning and sends the whole request to one specialist. */
   async function run(request: string, only?: AgentId) {
     if (running.value) return;
     log.value = [];
-    cancelled = false;
-    running.value = true;
     notes.value = {};
-    if (!only) setStatus("Lead", "Planning the steps");
-    try {
+    if (resume.value) saveTask("abandoned");
+    resume.value = undefined;
+    taskId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+    taskRequest = request;
+    await guarded(async () => {
+      if (!only) setStatus("Lead", "Planning the steps");
       if (!root.value) throw new Error("Choose a project folder first.");
       const steps = only ? [{ agent: only, task: request }] : await plan(request);
       add("plan", steps.map((s, i) => `${i + 1}. ${s.agent}: ${s.task}`).join("\n"));
@@ -381,34 +747,134 @@ export const useTeamStore = defineStore("team", () => {
         const label = agents.value.find((a) => a.id === s.agent)!.label;
         if (!notes.value[label]) note(label, "queued", `Step ${i + 1} of ${steps.length}: ${s.task}`);
       }
-      let earlier = "";
-      for (const [i, s] of steps.entries()) {
-        const agent = agents.value.find((a) => a.id === s.agent)!;
-        add("step", `Step ${i + 1} of ${steps.length}: ${agent.label} — ${s.task}`, agent.label);
-        setStatus(agent.label, "Starting");
-        const out = await runAgent(agent, s.task, earlier ? `Earlier steps:\n${earlier}` : "");
-        add("summary", out, agent.label);
-        note(agent.label, "done", out || "Finished");
-        earlier += `- ${agent.id}: ${out}\n`;
+      if (await execute(steps, 0, "")) activity.record("success", "Agent team finished a task");
+    });
+  }
+
+  /** Resume the step that stopped at a limit, with its conversation, then run the remaining steps. */
+  async function continueRun() {
+    const r = resume.value;
+    if (!r || running.value) return;
+    resume.value = undefined;
+    add("note", "Continuing from where it paused");
+    await guarded(async () => {
+      if (await execute(r.steps, r.index, r.earlier, r.msgs)) activity.record("success", "Agent team finished a task");
+    });
+  }
+
+  /** What has been said with each agent. Kept until the app closes. */
+  const chats = ref<Record<AgentId, ChatLine[]>>({});
+  const histories = new Map<AgentId, Msg[]>();
+  /** Jobs the team has finished, oldest first: the shared memory every agent can draw on. */
+  const memory: { agent: AgentId; task: string; summary: string }[] = [];
+  const recall = (limit: number) => memory.slice(-limit).map((m) => `- ${m.agent}, "${m.task}": ${m.summary}`.slice(0, 400)).join("\n");
+  function remember(agent: AgentId, task: string, summary: string) {
+    memory.push({ agent, task, summary });
+    if (memory.length > 50) memory.shift();
+    persist(() => commands.townAddMemory(agent, task, summary));
+  }
+
+  // ------------------------------------------------------------ the town database
+
+  let saveFailed = false;
+  /** Saving must never break a run: report the first failure and carry on in memory. */
+  function persist(write: () => Promise<unknown>) {
+    void Promise.resolve()
+      .then(write)
+      .catch((e) => {
+        if (!saveFailed) add("note", `Progress is not being saved: ${toMessage(e)}`);
+        saveFailed = true;
+      });
+  }
+  let taskId = "";
+  let taskRequest = "";
+  function saveTask(status: "running" | "paused" | "done" | "abandoned", at?: Resume, reason = "") {
+    if (!taskId) return;
+    const data = at ? { ...at, request: taskRequest, root: root.value, reason } : { request: taskRequest };
+    // a copy now, because the conversation keeps changing while the save is on its way
+    const copy = JSON.parse(JSON.stringify(data));
+    const id = taskId;
+    persist(() => commands.townSaveTask(id, status, copy));
+  }
+
+  interface Saved {
+    messages: { agent: AgentId; from: ChatLine["from"]; text: string }[];
+    agents: { agent: AgentId; history: Msg[] | null }[];
+    memory: { agent: AgentId; task: string; summary: string }[];
+    task: { id: string; status: "running" | "paused"; data: Resume & { request: string; root: string; reason: string } } | null;
+  }
+  /** Carry on from what was saved last time: chats, memory and any unfinished task. */
+  async function restore() {
+    const saved = (await commands.townLoad()) as Saved | undefined;
+    if (!saved?.messages) return;
+    const lines: Record<AgentId, ChatLine[]> = {};
+    for (const m of saved.messages) (lines[m.agent] ??= []).push({ from: m.from, text: m.text });
+    chats.value = lines;
+    for (const a of saved.agents) if (a.history?.length) histories.set(a.agent, a.history);
+    memory.splice(0, memory.length, ...saved.memory);
+
+    const t = saved.task;
+    const known = (id: AgentId) => agents.value.some((a) => a.id === id);
+    if (!t?.data?.msgs || running.value || !t.data.steps.slice(t.data.index).every((s) => known(s.agent))) return;
+    const { steps, index, earlier, msgs, request, reason } = t.data;
+    taskId = t.id;
+    taskRequest = request;
+    root.value = t.data.root || root.value;
+    const closed = t.status === "running";
+    if (closed) msgs.push({ role: "user", content: "The app was closed while you were working. Your last action may or may not have finished, so check before repeating it." });
+    resume.value = { steps, index, earlier, msgs };
+    const why = closed ? "The app was closed during this task." : reason;
+    steps.slice(index).forEach((s, i) => {
+      const label = agents.value.find((a) => a.id === s.agent)!.label;
+      if (i === 0) note(label, "paused", `${why} Press Continue to resume.`);
+      else if (!notes.value[label]) note(label, "queued", `Step ${index + i + 1} of ${steps.length}: ${s.task}`);
+    });
+    add("error", `${why} Press Continue to resume: ${request}`);
+  }
+  function say(id: AgentId, from: ChatLine["from"], text: string) {
+    persist(() => commands.townAddMessage(id, from, text));
+    chats.value = { ...chats.value, [id]: [...(chats.value[id] ?? []), { from, text }] };
+  }
+  function clearChat(id: AgentId) {
+    histories.delete(id);
+    const rest = { ...chats.value };
+    delete rest[id];
+    chats.value = rest;
+    persist(() => commands.townClearChat(id));
+  }
+
+  /** Send one message to one agent. It may use its tools before answering. */
+  async function talk(id: AgentId, text: string) {
+    const agent = agents.value.find((a) => a.id === id);
+    if (!agent || running.value || !text.trim()) return;
+    say(id, "you", text.trim());
+    await guarded(async () => {
+      setStatus(agent.label, "Listening");
+      const history = histories.get(id);
+      // keep the system prompt and the most recent part of a long conversation
+      if (history && history.length > 40) history.splice(1, history.length - 30);
+      history?.push({ role: "user", content: text.trim() });
+      try {
+        const { outcome, msgs } = await runAgent(agent, text.trim(), "", history, true);
+        histories.set(id, msgs);
+        const copy = JSON.parse(JSON.stringify(msgs));
+        persist(() => commands.townSaveAgent(id, copy));
+        const answer = outcome.done ? outcome.summary || "(no answer)" : `I had to stop. ${outcome.reason}`;
+        say(id, "agent", answer);
+        note(agent.label, "done", answer);
+      } catch (e) {
+        say(id, "error", cancelled ? "Stopped" : toMessage(e));
+        throw e;
       }
-      activity.record("success", "Agent team finished a task");
-    } catch (e) {
-      add("error", toMessage(e));
-      // Show the failure on the card of the agent that was working.
-      const who = status.value?.agent;
-      if (who) note(who, "error", cancelled ? "Stopped" : toMessage(e));
-    } finally {
-      // Agents that never got their turn are not "queued" any more.
-      notes.value = Object.fromEntries(Object.entries(notes.value).filter(([, n]) => n.phase !== "queued"));
-      running.value = false;
-      status.value = undefined;
-      decide(false);
-    }
+    });
   }
 
   function isEdited(a: AgentDef): boolean {
     return !a.custom && a.prompt !== (DEFAULT_PROMPTS as Record<string, string>)[a.id];
   }
 
-  return { isEdited, saveAgent, removeAgent, agents, root, autoWrites, keySet, log, running, approval, status, notes, refreshKey, setKey, reset, decide, stop, run };
+  // without the desktop app there is nothing to restore
+  void restore().catch(() => {});
+
+  return { chats, talk, clearChat, helpers, maxStepRounds, maxTaskRounds, resume, continueRun, isEdited, saveAgent, removeAgent, agents, root, autoWrites, autoApp, talkModel, visit, keySet, log, running, approval, status, notes, refreshKey, setKey, reset, decide, stop, run };
 });

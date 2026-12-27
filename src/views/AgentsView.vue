@@ -1,7 +1,10 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from "vue";
-import { Check, FolderOpen, LoaderCircle, Pencil, Play, Plus, Square, Trash2, Users, X } from "lucide-vue-next";
+import { computed, onMounted, onUnmounted, ref } from "vue";
+import { Check, FastForward, FolderOpen, LayoutGrid, LoaderCircle, MessageCircle, Map as MapIcon, Pencil, Play, Plus, Square, Trash2, X } from "lucide-vue-next";
+import AgentChat from "../components/agents/AgentChat.vue";
+import AgentAvatar from "../components/agents/AgentAvatar.vue";
 import AgentEditor from "../components/agents/AgentEditor.vue";
+import AgentTown from "../components/agents/AgentTown.vue";
 import ConfirmDialog from "../components/common/ConfirmDialog.vue";
 import BaseButton from "../components/common/BaseButton.vue";
 import PageContainer from "../components/layout/PageContainer.vue";
@@ -37,29 +40,34 @@ function go() {
   if (text) void team.run(text, only.value || undefined);
 }
 
-const KIND_STYLE: Record<string, string> = {
-  plan: "text-text-primary",
-  step: "mt-2 font-semibold text-accent-lime",
-  tool: "font-mono text-xs text-text-secondary",
-  result: "whitespace-pre-wrap font-mono text-xs text-text-secondary/80 line-clamp-6",
-  summary: "whitespace-pre-wrap text-text-primary",
-  note: "text-xs text-warning",
-  error: "text-danger",
-};
 const providerName = (p: Provider) => (p === "ollama" ? "Ollama" : "OpenRouter");
 const toolLabel = (t: Tool) => ALL_TOOLS.find((x) => x.id === t)?.label ?? t;
 const working = (a: AgentDef) => team.running && ["working", "waiting"].includes(team.notes[a.label]?.phase ?? "");
 const note = (a: AgentDef) => team.notes[a.label];
+const helperNote = (a: AgentDef) => team.notes[`${a.label} helper`];
 const phase = (a: AgentDef): Phase | "idle" => note(a)?.phase ?? "idle";
 const seconds = (a: AgentDef) => Math.max(0, Math.floor((now.value - (note(a)?.since ?? now.value)) / 1000));
 const PHASE: Record<Phase | "idle", { label: string; box: string; dot: string }> = {
   idle: { label: "Idle", box: "border-border-subtle", dot: "bg-text-secondary/50" },
   queued: { label: "Queued", box: "border-border-subtle", dot: "bg-text-secondary" },
   working: { label: "Working", box: "border-accent-lime/60 bg-accent-lime-soft/40 text-text-primary", dot: "bg-accent-lime" },
+  paused: { label: "Paused", box: "border-warning/70 bg-warning/10", dot: "bg-warning" },
   waiting: { label: "Needs your approval", box: "border-warning/70 bg-warning/10", dot: "bg-warning" },
   done: { label: "Done", box: "border-border-subtle", dot: "bg-accent-lime" },
   error: { label: "Failed", box: "border-danger/70 bg-danger/10", dot: "bg-danger" },
 };
+
+const VIEW_KEY = "serverapp.agents.view";
+const layout = ref<"town" | "cards">(localStorage.getItem(VIEW_KEY) === "cards" ? "cards" : "town");
+function setLayout(v: "town" | "cards") {
+  layout.value = v;
+  localStorage.setItem(VIEW_KEY, v);
+}
+
+const chattingWith = ref<AgentId>();
+const chatAgent = computed(() => team.agents.find((a) => a.id === chattingWith.value));
+/** The last thing that went wrong or finished, so a task's outcome is visible without a log. */
+const outcome = computed(() => (team.running ? undefined : [...team.log].reverse().find((e) => e.kind === "error" || e.kind === "summary")));
 
 const editorOpen = ref(false);
 const editing = ref<AgentDef | undefined>();
@@ -104,6 +112,13 @@ const inputClass = "h-8 rounded-control border border-border-strong bg-app-bg px
           <label class="flex items-center gap-2 text-[13px] text-text-secondary">
             <input v-model="team.autoWrites" type="checkbox" /> Apply file changes without asking (shell commands always ask)
           </label>
+          <label class="flex items-center gap-2 text-[13px] text-text-secondary">
+            <input v-model="team.autoApp" type="checkbox" /> Let agents start, stop and run things in ServerApp without asking
+          </label>
+          <label class="flex items-center gap-2 text-[13px] text-text-secondary">
+            <span class="shrink-0">Ollama model for teammate talk</span>
+            <input v-model="team.talkModel" type="text" placeholder="Blank: each agent's own model. For example qwen2.5:3b" :class="[inputClass, 'flex-1 font-mono text-xs']" spellcheck="false" />
+          </label>
           <form class="flex items-center gap-2" @submit.prevent="saveKey">
             <input v-model="keyInput" type="password" autocomplete="off" :placeholder="team.keySet ? 'OpenRouter key saved. Paste a new one to replace it' : 'OpenRouter API key (optional)'" aria-label="OpenRouter API key" :class="[inputClass, 'flex-1 font-mono text-xs']" />
             <BaseButton type="submit" :disabled="!inApp || !keyInput.trim()">Save key</BaseButton>
@@ -127,8 +142,23 @@ const inputClass = "h-8 rounded-control border border-border-strong bg-app-bg px
             </select>
             <span class="flex-1" />
             <BaseButton v-if="team.running" variant="danger" @click="team.stop()"><Square :size="13" aria-hidden="true" /> Stop</BaseButton>
-            <BaseButton v-else type="submit" variant="primary" :disabled="!inApp || !request.trim() || !team.root.trim()"><Play :size="13" aria-hidden="true" /> Run</BaseButton>
+            <BaseButton v-if="!team.running && team.resume" variant="primary" @click="team.continueRun()"><FastForward :size="13" aria-hidden="true" /> Continue</BaseButton>
+            <BaseButton v-if="!team.running" type="submit" :variant="team.resume ? 'secondary' : 'primary'" :disabled="!inApp || !request.trim() || !team.root.trim()"><Play :size="13" aria-hidden="true" /> Run</BaseButton>
           </div>
+          <p v-if="outcome?.kind === 'error'" class="break-words text-xs text-danger" role="alert">{{ outcome.text }}</p>
+          <p v-else-if="outcome" class="text-xs text-text-secondary">Finished. Each agent's report is in its chat: visit them in the village, or press Chat on a card.</p>
+          <details class="text-xs text-text-secondary">
+            <summary class="cursor-pointer hover:text-text-primary">Limits</summary>
+            <div class="mt-2 flex flex-wrap items-center gap-x-5 gap-y-2">
+              <label class="flex items-center gap-2">Rounds per step
+                <input v-model.number="team.maxStepRounds" type="number" min="5" max="200" :class="[inputClass, 'w-20']" />
+              </label>
+              <label class="flex items-center gap-2">Rounds per task
+                <input v-model.number="team.maxTaskRounds" type="number" min="10" max="1000" :class="[inputClass, 'w-20']" />
+              </label>
+            </div>
+            <p class="mt-1.5">An agent stops by itself when it is done, or when it repeats the same action or keeps failing. These limits only catch runaways, and a paused step can be continued.</p>
+          </details>
         </form>
       </section>
 
@@ -141,7 +171,7 @@ const inputClass = "h-8 rounded-control border border-border-strong bg-app-bg px
 
       <section v-if="team.approval" class="rounded-card border border-accent-lime bg-panel-bg px-5 py-4" role="alertdialog" aria-label="Approval needed">
         <p class="text-[13px] font-semibold">
-          {{ team.approval.agent }} wants to {{ team.approval.kind === "write_file" ? "write a file" : "run a command" }}
+          {{ team.approval.agent }} wants to {{ { write_file: "write a file", run_cmd: "run a command", open_project: "work in this folder", serverapp: "use ServerApp" }[team.approval.kind] }}
         </p>
         <code class="mt-1 block break-all font-mono text-xs text-text-secondary">{{ team.approval.detail }}</code>
         <div class="mt-3 flex gap-2">
@@ -150,28 +180,20 @@ const inputClass = "h-8 rounded-control border border-border-strong bg-app-bg px
         </div>
       </section>
 
-      <section v-if="team.log.length" class="rounded-card border border-border-subtle bg-panel-bg">
-        <header class="flex items-center gap-2 border-b border-border-subtle px-5 py-3">
-          <Users :size="15" class="text-text-secondary" aria-hidden="true" />
-          <h2 class="flex-1 text-[15px] font-semibold">Activity</h2>
-          <span v-if="team.running" class="text-xs text-text-secondary">Working…</span>
-        </header>
-        <ul class="flex flex-col gap-1 px-5 py-4 text-[13px]" aria-live="polite">
-          <li v-for="e in team.log" :key="e.id" :class="KIND_STYLE[e.kind]">
-            <span v-if="e.kind === 'tool' || e.kind === 'result'" class="mr-1.5 text-text-secondary">{{ e.agent }}</span>{{ e.text }}
-          </li>
-        </ul>
-      </section>
-
       <section>
         <header class="mb-3 flex items-center gap-3">
           <h2 class="flex-1 text-[15px] font-semibold">Your team</h2>
+          <div class="flex rounded-control border border-border-subtle p-0.5" role="group" aria-label="Team layout">
+            <button type="button" class="flex items-center gap-1.5 rounded-control px-2.5 py-1 text-xs" :class="layout === 'town' ? 'bg-accent-lime-soft text-accent-lime' : 'text-text-secondary hover:text-text-primary'" :aria-pressed="layout === 'town'" @click="setLayout('town')"><MapIcon :size="12" aria-hidden="true" /> Town</button>
+            <button type="button" class="flex items-center gap-1.5 rounded-control px-2.5 py-1 text-xs" :class="layout === 'cards' ? 'bg-accent-lime-soft text-accent-lime' : 'text-text-secondary hover:text-text-primary'" :aria-pressed="layout === 'cards'" @click="setLayout('cards')"><LayoutGrid :size="12" aria-hidden="true" /> Cards</button>
+          </div>
           <BaseButton variant="primary" @click="openEditor()"><Plus :size="13" aria-hidden="true" /> New agent</BaseButton>
         </header>
-        <ul class="grid grid-cols-3 gap-3 max-xl:grid-cols-2 max-md:grid-cols-1">
+        <AgentTown v-if="layout === 'town'" :agents="[...team.agents, ...team.helpers]" :notes="team.notes" :chatting="chattingWith" :visit="team.visit" @talk="chattingWith = $event.id" />
+        <ul v-else class="grid grid-cols-3 gap-3 max-xl:grid-cols-2 max-md:grid-cols-1">
           <li v-for="a in team.agents" :key="a.id" class="flex flex-col gap-3 rounded-card border bg-panel-bg p-4" :class="working(a) ? 'border-accent-lime' : 'border-border-subtle'">
             <div class="flex items-start gap-3">
-              <div class="grid size-9 shrink-0 place-items-center rounded-lg bg-accent-lime-soft text-sm font-semibold text-accent-lime" aria-hidden="true">{{ a.label.slice(0, 1).toUpperCase() }}</div>
+              <AgentAvatar :id="a.id" />
               <div class="min-w-0 flex-1">
                 <div class="flex flex-wrap items-center gap-1.5">
                   <h3 class="truncate text-[14px] font-semibold">{{ a.label }}</h3>
@@ -189,6 +211,7 @@ const inputClass = "h-8 rounded-control border border-border-strong bg-app-bg px
                 <span v-if="note(a) && (phase(a) === 'working' || phase(a) === 'waiting')" class="ml-auto font-normal tabular-nums text-text-secondary">{{ seconds(a) }}s</span>
               </div>
               <p v-if="note(a)" class="mt-1 line-clamp-3 break-words text-text-secondary">{{ note(a)!.text }}</p>
+              <p v-if="helperNote(a)" class="mt-1 line-clamp-2 break-words border-l-2 border-accent-lime pl-2 text-text-secondary">Helper: {{ helperNote(a)!.text }}</p>
             </div>
             <dl class="grid grid-cols-[3.5rem_1fr] gap-x-2 gap-y-1 text-xs">
               <dt class="text-text-secondary">Main</dt>
@@ -201,6 +224,7 @@ const inputClass = "h-8 rounded-control border border-border-strong bg-app-bg px
               <li v-if="a.tools.length === 0" class="text-[11px] text-text-secondary">Plans only, no tools</li>
             </ul>
             <div class="mt-auto flex gap-2">
+              <BaseButton size="sm" variant="primary" class="flex-1" @click="chattingWith = a.id"><MessageCircle :size="12" aria-hidden="true" /> Chat</BaseButton>
               <BaseButton size="sm" class="flex-1" @click="openEditor(a)"><Pencil :size="12" aria-hidden="true" /> Edit</BaseButton>
               <BaseButton v-if="a.custom" size="sm" variant="ghost" :aria-label="`Delete ${a.label}`" @click="confirmRemove = a.id"><Trash2 :size="12" aria-hidden="true" /></BaseButton>
             </div>
@@ -210,6 +234,7 @@ const inputClass = "h-8 rounded-control border border-border-strong bg-app-bg px
     </div>
   </PageContainer>
 
+  <AgentChat v-if="chatAgent" :agent="chatAgent" @close="chattingWith = undefined" @edit="openEditor(chatAgent)" />
   <AgentEditor :open="editorOpen" :agent="editing" :error="editorError" @save="saveEditor" @remove="confirmRemove = $event" @close="editorOpen = false" />
   <ConfirmDialog
     :open="confirmRemove !== undefined"

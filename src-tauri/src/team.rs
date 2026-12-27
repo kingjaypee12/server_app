@@ -172,6 +172,38 @@ pub fn list_dir(root: &str, rel: &str) -> Result<String, TeamError> {
     Ok(if rows.is_empty() { "(empty)".into() } else { rows.join("\n") })
 }
 
+/// Names only, never contents, so the Lead can help find a project. An empty path lists where to start:
+/// the drives and the folders of the user's sites.
+pub fn list_folder(paths: &AppPaths, path: &str) -> Result<String, TeamError> {
+    const MAX_ROWS: usize = 200;
+    if path.trim().is_empty() {
+        let mut rows: Vec<String> = sites::load(paths)
+            .unwrap_or_default()
+            .iter()
+            .filter(|s| !s.path.is_empty())
+            .map(|s| format!("site {}: {}", s.domain, s.path))
+            .collect();
+        rows.extend(('C'..='Z').map(|d| format!("{d}:\\")).filter(|d| Path::new(d).is_dir()).map(|d| format!("drive {d}")));
+        return Ok(rows.join("\n"));
+    }
+    let dir = Path::new(path.trim());
+    if !dir.is_absolute() {
+        return invalid("give a full path, such as D:\\projects");
+    }
+    let mut rows: Vec<String> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok())
+        .filter(|e| !SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref()))
+        .map(|e| format!("{} {}", if e.path().is_dir() { "d" } else { "f" }, e.file_name().to_string_lossy()))
+        .collect();
+    rows.sort(); // folders ("d") come before files ("f")
+    let extra = rows.len().saturating_sub(MAX_ROWS);
+    rows.truncate(MAX_ROWS);
+    if extra > 0 {
+        rows.push(format!("…and {extra} more"));
+    }
+    Ok(if rows.is_empty() { "(empty)".into() } else { rows.join("\n") })
+}
+
 pub fn read_file(root: &str, rel: &str) -> Result<String, TeamError> {
     let (_, file) = resolve(root, rel)?;
     let text = String::from_utf8_lossy(&std::fs::read(file)?).to_string();
