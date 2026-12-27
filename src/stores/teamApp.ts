@@ -5,7 +5,7 @@
 import { repositories } from "../services/repositories";
 import type { NewSite } from "../services/repositories/types";
 import { commands, toMessage } from "../services/tauri/commands";
-import { devCommandLine } from "../utils/devServer";
+import { DEFAULT_DEV_COMMAND, devCommandLine } from "../utils/devServer";
 import { DEFAULT_PHP } from "../utils/php";
 import { useServicesStore } from "./services";
 import { useSitesStore } from "./sites";
@@ -20,6 +20,7 @@ export const APP_CONTEXT =
 export const APP_HELP = [
   '{"action":"app_status"}  (ServerApp\'s services and sites, and whether they are running)',
   '{"action":"run_site","domain":"blog.test"}  (starts what that site needs, including its dev server)',
+  '{"action":"set_dev_command","domain":"api.test","command":"npm run start:dev"}  (what run_site types to start a proxy site; always asks the user. Then use run_site again)',
   '{"action":"dev_output","domain":"blog.test"}  (what the site\'s dev server has printed)',
   '{"action":"site_log","domain":"blog.test","source":"access|laravel|wordpress"}',
   '{"action":"start_service","id":"mariadb"}  (also restart_service and stop_service)',
@@ -27,7 +28,7 @@ export const APP_HELP = [
   '{"action":"create_database","name":"blog"}  (MariaDB)',
 ].join("\n");
 
-export const APP_ACTIONS = new Set(["app_status", "run_site", "dev_output", "site_log", "start_service", "restart_service", "stop_service", "add_site", "create_database"]);
+export const APP_ACTIONS = new Set(["app_status", "run_site", "set_dev_command", "dev_output", "site_log", "start_service", "restart_service", "stop_service", "add_site", "create_database"]);
 
 const MAX_LOG = 3000;
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -45,6 +46,23 @@ async function refresh() {
   return { services, sites, terminals: useTerminalsStore() };
 }
 
+/** The script names in a project's package.json, so agents pick one that exists. */
+async function scripts(folder: string): Promise<string> {
+  try {
+    const text = await commands.teamReadFile(folder, "package.json");
+    return Object.keys((JSON.parse(text) as { scripts?: object }).scripts ?? {}).join(", ");
+  } catch {
+    return ""; // not a Node project, or unreadable
+  }
+}
+
+/** Said after a dev server's output when the command names a script the project does not have. */
+async function scriptHint(folder: string, output: string): Promise<string> {
+  if (!/missing script/i.test(output)) return "";
+  const names = await scripts(folder);
+  return `\nThe project has no such script. Its scripts are: ${names || "unknown, read package.json"}. Fix it yourself with set_dev_command, then run_site again.`;
+}
+
 /** The last lines on a dev server's terminal. */
 function devOutput(domain: string): string {
   const tab = useTerminalsStore().tabs.filter((t) => t.domain === domain && t.command).pop();
@@ -59,10 +77,12 @@ function devOutput(domain: string): string {
 async function status(): Promise<string> {
   const { services, sites, terminals } = await refresh();
   const service = services.services.filter((s) => s.status !== "not_installed").map((s) => `${s.id}: ${s.name}, ${s.status}`);
-  const site = sites.sites.map((s) => {
+  const site = await Promise.all(sites.sites.map(async (s) => {
+    const names = s.type === "proxy" && s.rootPath ? await scripts(s.rootPath) : "";
+    const run = s.type === "proxy" ? `, dev command "${s.devCommand || DEFAULT_DEV_COMMAND}"${names ? `, package.json scripts: ${names}` : ""}` : "";
     const dev = s.type === "proxy" ? `, port ${s.port}, dev server ${terminals.tabs.some((t) => t.domain === s.domain && t.command && !t.exited) ? "started here" : "not started here"}` : "";
-    return `${s.domain}: ${s.type}, ${s.status}${s.message ? ` (${s.message})` : ""}${s.rootPath ? `, folder ${s.rootPath}` : ""}${dev}`;
-  });
+    return `${s.domain}: ${s.type}, ${s.status}${s.message ? ` (${s.message})` : ""}${s.rootPath ? `, folder ${s.rootPath}` : ""}${dev}${run}`;
+  }));
   return `Services:\n${service.join("\n") || "(none installed)"}\nSites:\n${site.join("\n") || "(none)"}`;
 }
 
@@ -72,7 +92,11 @@ export async function runAppAction(act: Record<string, unknown>, access: AppAcce
   const allowed = async (detail: string) => access.auto || (await access.ask(detail));
   try {
     if (kind === "app_status") return await status();
-    if (kind === "dev_output") return devOutput(domain);
+    if (kind === "dev_output") {
+      const output = devOutput(domain);
+      const folder = useSitesStore().sites.find((s) => s.domain === domain)?.rootPath;
+      return output + (folder ? await scriptHint(folder, output) : "");
+    }
     if (kind === "site_log") {
       const source = act.source === "laravel" || act.source === "wordpress" ? act.source : "access";
       const { text } = await commands.siteLog(domain, source);
@@ -105,7 +129,21 @@ export async function runAppAction(act: Record<string, unknown>, access: AppAcce
       if (!dev) return `${site.domain} is being served at https://${site.domain}`;
       await terminals.openTab(site.domain, dev);
       await pause(6000); // give it time to print an address or an error
-      return `Started "${dev}" for https://${site.domain}.\n${devOutput(site.domain)}`;
+      const output = devOutput(site.domain);
+      return `Started "${dev}" for https://${site.domain}.\n${output}${await scriptHint(site.rootPath!, output)}`;
+    }
+
+    if (kind === "set_dev_command") {
+      const site = sites.sites.find((s) => s.domain === domain);
+      if (!site) return `ERROR: no site '${domain}'. Use app_status.`;
+      if (site.type !== "proxy" || !site.rootPath) return `ERROR: ${domain} has no dev server, so it has no dev command`;
+      const command = String(act.command ?? "").trim();
+      // it is typed into a terminal, so one visible line only
+      if (!command || command.length > 300 || /[\x00-\x1f\x7f]/.test(command)) return "ERROR: command must be a single line of at most 300 characters";
+      // asked even when agents may run ServerApp on their own: this decides what a later Run executes
+      if (!(await access.ask(`change the dev command of ${site.domain} from "${site.devCommand || DEFAULT_DEV_COMMAND}" to "${command}"`))) return "DENIED by user";
+      const failed = await sites.update(site.domain, { domain: site.domain, type: site.type, rootPath: site.rootPath, port: site.port, devCommand: command });
+      return failed ? `ERROR: ${failed}` : `The dev command of ${site.domain} is now "${command}". Use run_site to start it.`;
     }
 
     if (kind === "add_site") {
