@@ -12,15 +12,17 @@ const DEFAULT_TASK_ROUNDS = 150;
 const STALL_REPEATS = 3;
 const STALL_ERRORS = 4;
 const MAX_OUT = 6000;
-/** An agent may start this many helpers per step, each with its own short round budget. */
+/** An agent may start this many helpers per step, each within the step limit. */
 const MAX_HELPERS = 4;
 /** Teamwork limits, so agents cannot talk in circles. */
 const MAX_QUESTIONS = 3; // per step or chat message
 const MAX_SENDBACKS = 2; // per task
-const ANSWER_ROUNDS = 6;
+/** Jobs the Lead may hand to specialists in one chat message. */
+const MAX_ASSIGNS = 6;
+/** Times a teammate that stopped may be given the same work again, per step or chat message. */
+const MAX_RETRIES = 2;
 /** How long a reply stays up in town, so you can read it. */
 const SPEECH_MS = 4000;
-const HELPER_ROUNDS = 20;
 
 export type Provider = "ollama" | "openrouter";
 export interface ModelRef {
@@ -55,7 +57,7 @@ export interface AgentDef {
   helperOf?: AgentId;
   look?: AgentId;
   /** Set while a teammate has asked this agent something, or sent work back to it. */
-  consulted?: "answer" | "fix";
+  consulted?: "answer" | "fix" | "assign";
 }
 
 const LOCAL: ModelRef = { provider: "ollama", model: "qwen2.5-coder:7b" };
@@ -471,7 +473,11 @@ export const useTeamStore = defineStore("team", () => {
     helpers.value = [helper];
     try {
       const { outcome } = await runAgent(helper, task, "");
-      if (!outcome.done) return `HELPER STOPPED: ${outcome.reason}`;
+      if (!outcome.done) {
+        add("error", `Stopped before finishing: ${outcome.reason}`, helper.label);
+        say(parent.id, "team", `${helper.label} did not finish: ${outcome.reason}`);
+        return `HELPER STOPPED: ${outcome.reason}`;
+      }
       add("summary", outcome.summary, helper.label);
       return `HELPER DONE:\n${outcome.summary}`;
     } catch (e) {
@@ -486,16 +492,24 @@ export const useTeamStore = defineStore("team", () => {
     }
   }
 
-  /** Ask a teammate something, or send work back to them. The asker walks over and both chats keep it. */
-  async function consult(asker: AgentDef, act: Record<string, unknown>, asked: number): Promise<string> {
+  /** Ask a teammate something, send work back to them, or (Lead) hand them a job. The asker walks over and both chats keep it. */
+  async function consult(asker: AgentDef, act: Record<string, unknown>, asked: number, turn: Msg[]): Promise<string> {
+    // only the Lead hands out jobs; small models often call that "delegate", so it means the same here
+    const assign = asker.id === "lead" && (act.action === "assign" || act.action === "delegate");
     const fix = act.action === "send_back";
-    const text = String((fix ? act.problem : act.question) ?? "").trim();
+    const field = assign ? "task" : fix ? "problem" : "question";
+    const text = String(act[field] ?? "").trim();
     const to = String(act.to ?? "").trim().toLowerCase();
     const mate = agents.value.find((a) => a.id !== asker.id && (a.id === to || a.label.toLowerCase() === to));
-    if (!mate || (fix && mate.id === "lead")) return `ERROR: there is no teammate called '${to}' you can send this to`;
-    if (!text) return `ERROR: ${String(act.action)} needs "${fix ? "problem" : "question"}"`;
+    if (!mate || ((fix || assign) && mate.id === "lead")) return `ERROR: there is no teammate called '${to}' you can send this to`;
+    if (!text) return `ERROR: ${String(act.action)} needs "${field}"`;
     if (fix && sendBacks >= MAX_SENDBACKS) return `ERROR: work was already sent back ${MAX_SENDBACKS} times. Finish and report what is still wrong.`;
-    if (!fix && asked >= MAX_QUESTIONS) return `ERROR: you already asked ${MAX_QUESTIONS} questions. Carry on with what you know.`;
+    if (assign && asked >= MAX_ASSIGNS) return `ERROR: you already handed out ${MAX_ASSIGNS} jobs. Finish and report to the user.`;
+    if (!fix && !assign && asked >= MAX_QUESTIONS) return `ERROR: you already asked ${MAX_QUESTIONS} questions. Carry on with what you know.`;
+    // what stopped this teammate before, in this step or chat message
+    const marker = `RESULT:\nTEAMMATE STOPPED: ${mate.label} `;
+    const stops = turn.filter((m) => m.content.startsWith(marker));
+    if (stops.length > MAX_RETRIES) return `ERROR: ${mate.label} already stopped ${stops.length} times. Do not try again: finish and tell the user why.`;
     if (fix) sendBacks++;
 
     const exchange = (line: string) => {
@@ -503,34 +517,48 @@ export const useTeamStore = defineStore("team", () => {
       say(mate.id, "team", line);
     };
     const before = notes.value[mate.label];
+    let stopped = "";
     exchange(`${asker.label} → ${mate.label}: ${text}`);
     visit.value = { who: asker.label, to: mate.label };
     note(asker.label, "working", `${mate.label}, ${text}`, "visit");
 
-    const talk = !fix && talkModel.value.trim();
+    const talk = !fix && !assign && talkModel.value.trim();
     const teammate: AgentDef = {
       ...mate,
-      consulted: fix ? "fix" : "answer",
-      // answering only needs to look; fixing uses the teammate's own tools, with the usual approvals
-      tools: fix ? mate.tools : mate.tools.filter((t) => t === "list_dir" || t === "read_file"),
+      consulted: assign ? "assign" : fix ? "fix" : "answer",
+      // answering only needs to look; a job or a fix uses the teammate's own tools, with the usual approvals
+      tools: fix || assign ? mate.tools : mate.tools.filter((t) => t === "list_dir" || t === "read_file"),
       primary: talk ? { provider: "ollama", model: talk } : mate.primary,
     };
     try {
-      const request = fix ? `${asker.label} checked the work and sends it back to you: ${text}\nFix it.` : `${asker.label} asks you: ${text}`;
-      const { outcome } = await runAgent(teammate, request, memory.length ? `Recent work by the team:\n${recall(8)}` : "");
+      const again = stops.length ? "\nAn earlier attempt stopped before finishing. Check what is already done, then take a different approach." : "";
+      const request = assign ? `${asker.label} hands you this job: ${text}` : fix ? `${asker.label} checked the work and sends it back to you: ${text}\nFix it.` : `${asker.label} asks you: ${text}`;
+      const { outcome } = await runAgent(teammate, request + again, memory.length ? `Recent work by the team:\n${recall(8)}` : "");
       const reply = outcome.done ? outcome.summary || "(no answer)" : `I had to stop. ${outcome.reason}`;
       exchange(`${mate.label} → ${asker.label}: ${reply}`);
-      if (fix && outcome.done) remember(mate.id, `fix for ${asker.label}: ${text}`, reply);
+      if ((fix || assign) && outcome.done) remember(mate.id, assign ? text : `fix for ${asker.label}: ${text}`, reply);
+      if (!outcome.done) {
+        stopped = outcome.reason;
+        add("error", `Stopped before finishing: ${outcome.reason}`, mate.label);
+      }
       note(mate.label, "working", reply, "say");
       await new Promise((r) => setTimeout(r, SPEECH_MS));
-      return outcome.done ? `ANSWER from ${mate.label}:\n${reply}` : `TEAMMATE STOPPED: ${outcome.reason}`;
+      return outcome.done
+        ? `${assign ? "DONE by" : "ANSWER from"} ${mate.label}:\n${reply}`
+        : `TEAMMATE STOPPED: ${mate.label} did not finish. ${outcome.reason} ${
+            stops.length < MAX_RETRIES
+              ? "Try again: give the same teammate the work once more, in smaller or clearer steps that avoid what went wrong."
+              : "Do not try again: tell the user this and why."
+          }`;
     } catch (e) {
       if (cancelled) throw e;
       return `ERROR: ${mate.label} could not answer: ${toMessage(e)}`;
     } finally {
       visit.value = undefined;
       const rest = { ...notes.value };
-      if (before) rest[mate.label] = before;
+      // a teammate that could not finish keeps saying why on its card
+      if (stopped) rest[mate.label] = { phase: "paused", text: `Did not finish: ${stopped}`, since: Date.now() };
+      else if (before) rest[mate.label] = before;
       else delete rest[mate.label];
       notes.value = rest;
       setStatus(asker.label, `Back from talking with ${mate.label}`);
@@ -538,8 +566,10 @@ export const useTeamStore = defineStore("team", () => {
   }
 
   async function runAgent(agent: AgentDef, task: string, context: string, prior?: Msg[], chat = false, checkpoint?: (msgs: Msg[]) => void): Promise<{ outcome: StepOutcome; msgs: Msg[] }> {
-    const canDelegate = !agent.helperOf && !agent.consulted && agent.tools.length > 0;
     const isLead = agent.id === "lead";
+    const canTeam = !agent.helperOf && !agent.consulted && agent.tools.length > 0;
+    // the Lead hands work to the specialists themselves; a copy of the Lead could not do it
+    const canDelegate = canTeam && !isLead;
     const others = agents.value.filter((a) => a.id !== "lead").map((a) => a.id);
     const system =
       `You are the ${agent.label} agent.\n${agent.prompt.trim()}\n\n${APP_CONTEXT}\n` +
@@ -552,12 +582,16 @@ export const useTeamStore = defineStore("team", () => {
       (canDelegate
         ? `delegate starts a helper that does that job and reports back. It knows only what you write in "task". "to" may be one of: ${others.join(", ")}. Use it for a separate lookup or side job, at most ${MAX_HELPERS} times.\n`
         : "") +
-      (canDelegate
+      (canTeam
         ? `You have teammates: ${agents.value.filter((a) => a.id !== agent.id).map((a) => a.id).join(", ")}. Talk to them like a team:\n` +
-          '{"action":"ask_teammate","to":"backend","question":"..."}  (when they know something you need)\n' +
-          '{"action":"send_back","to":"backend","problem":"what is wrong and where"}  (when their work has a bug; check it again afterwards)\n'
+          '{"action":"ask_teammate","to":"backend","question":"..."}  (a quick question only, when they know something you need)\n' +
+          (isLead
+            ? '{"action":"assign","to":"frontend","task":"the whole job, with every detail needed"}  (they do the work and report back)\n' +
+              "Your job is only to plan and hand out work. Never write code or do front-end, back-end, DevOps, testing or security work yourself: when the user asks for any of it, use assign.\n"
+            : '{"action":"send_back","to":"backend","problem":"what is wrong and where"}  (when their work has a bug; check it again afterwards)\n')
         : "") +
       (agent.consulted === "answer" ? "A teammate is asking you a question. Answer it in the summary of a finish action, in a few short sentences.\n" : "") +
+      (agent.consulted === "assign" ? "The Lead handed you a job. Do it, then finish with a short report of what you did.\n" : "") +
       (agent.consulted === "fix" ? "A teammate sent work back to you. Fix it, then finish with a short report of what you changed.\n" : "") +
       (agent.helperOf ? "You are a helper: do only this job, then finish with a short report of what you found or changed.\n" : "") +
       "Do not guess file names: list a folder before reading a path you have not seen. Work in small steps, " +
@@ -576,11 +610,11 @@ export const useTeamStore = defineStore("team", () => {
     let lastSig = "";
     let repeats = 0;
     let errorsInRow = 0;
-    const short = agent.consulted === "answer" ? ANSWER_ROUNDS : agent.helperOf || agent.consulted ? HELPER_ROUNDS : 0;
-    const limit = short ? Math.min(short, maxStepRounds.value) : maxStepRounds.value;
+    const limit = maxStepRounds.value;
     for (let round = 0; round < limit; round++) {
       if (taskRounds >= maxTaskRounds.value) return paused(`Reached the limit of ${maxTaskRounds.value} rounds for this task.`);
       taskRounds++;
+      if (agent.consulted === "answer" && round === limit - 1) msgs.push({ role: "user", content: "Last turn: use finish now and answer with what you know." });
       compact(msgs);
       const reply = await ask(agent, msgs);
       msgs.push({ role: "assistant", content: reply });
@@ -596,13 +630,16 @@ export const useTeamStore = defineStore("team", () => {
       } else if (act.action === "finish") {
         const summary = typeof act.summary === "object" && act.summary ? readable(act.summary) : String(act.summary ?? "");
         return { outcome: { done: true, summary }, msgs };
-      } else if ((act.action === "ask_teammate" || act.action === "send_back") && canDelegate) {
-        const asked = msgs.slice(turnStart).filter((m) => m.content.startsWith("RESULT:\nANSWER from")).length;
-        const result = await consult(agent, act, asked);
+      } else if (canTeam && (act.action === "ask_teammate" || (isLead ? act.action === "assign" || act.action === "delegate" || act.action === "send_back" : act.action === "send_back"))) {
+        const counted = act.action === "ask_teammate" ? "RESULT:\nANSWER from" : "RESULT:\nDONE by";
+        const asked = msgs.slice(turnStart).filter((m) => m.content.startsWith(counted)).length;
+        const result = await consult(agent, act, asked, msgs.slice(turnStart));
         if (cancelled) throw new Error("Stopped");
         msgs.push({ role: "user", content: `RESULT:\n${result.slice(0, MAX_OUT)}` });
-        failed = !result.startsWith("ANSWER");
-        sig = `${act.action}|${String(act.to ?? "")}|${String(act.question ?? act.problem ?? "")}`;
+        failed = !result.startsWith("ANSWER") && !result.startsWith("DONE by");
+        sig = `${act.action}|${String(act.to ?? "")}|${String(act.question ?? act.problem ?? act.task ?? "")}`;
+        // a retry after a stop is wanted, so it does not count as repeating itself
+        if (result.startsWith("TEAMMATE STOPPED")) sig += `|${msgs.length}`;
       } else if (act.action === "delegate" && canDelegate) {
         const used = msgs.slice(turnStart).filter((m) => m.content.startsWith("RESULT:\nHELPER")).length;
         const result = await delegate(agent, act, used);
@@ -895,7 +932,7 @@ export const useTeamStore = defineStore("team", () => {
     const msgs: Msg[] = [{ role: "system", content: system }, ...past.slice(1).slice(-30), { role: "user", content: text }];
     try {
       let answer = "I looked around but could not finish an answer. Ask me again in a moment.";
-      for (let round = 0; round < ANSWER_ROUNDS; round++) {
+      for (let round = 0; round < maxStepRounds.value; round++) {
         let reply: string;
         try {
           reply = await commands.teamChat(agent.primary.provider, agent.primary.model, msgs);
