@@ -843,10 +843,116 @@ export const useTeamStore = defineStore("team", () => {
     persist(() => commands.townClearChat(id));
   }
 
+  // ------------------------------------------------------------ chatting while the team works
+
+  /** Agents answering you on the side, and what each is doing. They never touch the running task. */
+  const asides = ref<Record<AgentId, string>>({});
+  /** Which side chat is current per agent; Stop bumps it so a late reply is dropped. */
+  const asideTurn = new Map<AgentId, number>();
+  const LOOK_ACTIONS = new Set(["app_status", "dev_output", "site_log"]);
+
+  /** Is this agent in the middle of the running work (as opposed to idle or waiting its turn)? */
+  function isBusy(label: string): boolean {
+    return running.value && ["working", "waiting"].includes(notes.value[label]?.phase ?? "");
+  }
+  function setAside(id: AgentId, text?: string) {
+    const rest = { ...asides.value };
+    if (text) rest[id] = text;
+    else delete rest[id];
+    asides.value = rest;
+  }
+  function stopAside(id: AgentId) {
+    if (!asides.value[id]) return;
+    asideTurn.set(id, (asideTurn.get(id) ?? 0) + 1);
+    setAside(id);
+    say(id, "error", "Stopped");
+  }
+
+  /** A read-only chat: the agent may look at files and status, but changes nothing while others work. */
+  async function aside(agent: AgentDef, text: string) {
+    const id = agent.id;
+    const turn = (asideTurn.get(id) ?? 0) + 1;
+    asideTurn.set(id, turn);
+    const stale = () => asideTurn.get(id) !== turn;
+    say(id, "you", text);
+    setAside(id, "Thinking\u2026");
+
+    const files = agent.tools.filter((t) => t === "list_dir" || t === "read_file");
+    const app = agent.tools.includes("serverapp");
+    const doing = Object.entries(notes.value).map(([who, n]) => `- ${who}: ${n.phase}, ${n.text}`.slice(0, 300)).join("\n");
+    const system =
+      `You are the ${agent.label} agent.\n${agent.prompt.trim()}\n\n${APP_CONTEXT}\n` +
+      `Project folder: ${root.value || "none yet"}.\n` +
+      "You are talking with the user while your teammates are working. Reply with EXACTLY ONE JSON object per turn.\nAvailable actions:\n" +
+      files.map((t) => TOOL_HELP[t]).join("\n") +
+      (app ? '\n{"action":"app_status"}\n{"action":"dev_output","domain":"blog.test"}\n{"action":"site_log","domain":"blog.test","source":"access|laravel|wordpress"}' : "") +
+      '\n{"action":"finish","summary":"your answer, in plain friendly language"}\n' +
+      "You cannot change files or run commands until the team is done. If the user asks for that, say you can do it once the current task finishes.\n" +
+      (doing ? `What the team is doing right now:\n${doing}\n` : "") +
+      (memory.length ? `Recent work by the team, oldest first:\n${recall(8)}` : "");
+
+    const past = histories.get(id) ?? [];
+    const msgs: Msg[] = [{ role: "system", content: system }, ...past.slice(1).slice(-30), { role: "user", content: text }];
+    try {
+      let answer = "I looked around but could not finish an answer. Ask me again in a moment.";
+      for (let round = 0; round < ANSWER_ROUNDS; round++) {
+        let reply: string;
+        try {
+          reply = await commands.teamChat(agent.primary.provider, agent.primary.model, msgs);
+        } catch {
+          if (stale()) return;
+          reply = await commands.teamChat(agent.fallback.provider, agent.fallback.model, msgs);
+        }
+        if (stale()) return;
+        msgs.push({ role: "assistant", content: reply });
+        const act = extractJson(reply);
+        const kind = typeof act?.action === "string" ? act.action : "";
+        if (!act || !kind) {
+          answer = chatText(reply);
+          break;
+        }
+        if (kind === "finish") {
+          answer = (typeof act.summary === "object" && act.summary ? readable(act.summary) : String(act.summary ?? "")) || "(no answer)";
+          break;
+        }
+        let result: string;
+        try {
+          const path = String(act.path ?? ".");
+          if (kind === "list_dir" && files.includes("list_dir")) {
+            setAside(id, `Looking in ${path}`);
+            result = await commands.teamListDir(root.value, path);
+          } else if (kind === "read_file" && files.includes("read_file")) {
+            setAside(id, `Reading ${path}`);
+            result = await commands.teamReadFile(root.value, path);
+          } else if (app && LOOK_ACTIONS.has(kind)) {
+            setAside(id, "Checking ServerApp");
+            result = await runAppAction(act, { auto: false, ask: async () => false });
+          } else {
+            result = `DENIED: '${kind}' is not available while the team is working.`;
+          }
+        } catch (e) {
+          result = `ERROR: ${toMessage(e)}`;
+        }
+        if (stale()) return;
+        msgs.push({ role: "user", content: `RESULT:\n${result.slice(0, MAX_OUT)}` });
+        setAside(id, "Thinking\u2026");
+      }
+      histories.set(id, msgs);
+      const copy = JSON.parse(JSON.stringify(msgs));
+      persist(() => commands.townSaveAgent(id, copy));
+      say(id, "agent", answer);
+    } catch (e) {
+      if (!stale()) say(id, "error", toMessage(e));
+    } finally {
+      if (!stale()) setAside(id);
+    }
+  }
+
   /** Send one message to one agent. It may use its tools before answering. */
   async function talk(id: AgentId, text: string) {
     const agent = agents.value.find((a) => a.id === id);
-    if (!agent || running.value || !text.trim()) return;
+    if (!agent || !text.trim() || asides.value[id] || isBusy(agent.label)) return;
+    if (running.value) return aside(agent, text.trim());
     say(id, "you", text.trim());
     await guarded(async () => {
       setStatus(agent.label, "Listening");
@@ -876,5 +982,5 @@ export const useTeamStore = defineStore("team", () => {
   // without the desktop app there is nothing to restore
   void restore().catch(() => {});
 
-  return { chats, talk, clearChat, helpers, maxStepRounds, maxTaskRounds, resume, continueRun, isEdited, saveAgent, removeAgent, agents, root, autoWrites, autoApp, talkModel, visit, keySet, log, running, approval, status, notes, refreshKey, setKey, reset, decide, stop, run };
+  return { chats, talk, asides, isBusy, stopAside, clearChat, helpers, maxStepRounds, maxTaskRounds, resume, continueRun, isEdited, saveAgent, removeAgent, agents, root, autoWrites, autoApp, talkModel, visit, keySet, log, running, approval, status, notes, refreshKey, setKey, reset, decide, stop, run };
 });
