@@ -1,7 +1,8 @@
 /**
  * A bit of fun: stand still on a bridge for a moment and your villager goes fishing.
- * Everything is drawn here, so it needs no image files.
+ * Agents and neighbours do it too (see hobbies.ts). People and rods are pictures; the line, float and fish are drawn here.
  */
+import { rodTip } from "./avatars";
 import { fishingSpot, type Extra, type Pt, type Walker } from "./engine";
 
 /** Seconds of standing still before the rod comes out. */
@@ -34,6 +35,7 @@ export function createFishing(onCatch: () => void = () => {}) {
     if (moved) {
       still = 0;
       angler = undefined;
+      you.fishing = undefined;
       return;
     }
     if (!angler) {
@@ -54,6 +56,9 @@ export function createFishing(onCatch: () => void = () => {}) {
       onCatch();
       go("show");
     } else if (stage === "show" && time >= SHOW) go("cast");
+    // the rod goes up to throw, to reel in and to show the catch, and dips on a bite
+    const up = stage === "cast" ? time < CAST * 0.35 : stage === "reel" || stage === "show";
+    you.fishing = { frame: up ? 2 : stage === "bite" ? Math.floor(time * 10) % 2 : 1, left: spot!.x < you.x };
   }
 
   function fish(ctx: CanvasRenderingContext2D, x: number, y: number, flip: number) {
@@ -72,24 +77,10 @@ export function createFishing(onCatch: () => void = () => {}) {
   }
 
   function draw(ctx: CanvasRenderingContext2D, you: Walker, target: NonNullable<typeof spot>) {
-    const side = target.dir === 3 ? -1 : 1;
-    const hand = { x: you.x + side * 10, y: you.y - 30 };
-    const reach = { 0: [18, -22], 1: [36, -34], 2: [16, -56], 3: [-36, -34] }[target.dir]!;
+    const side = target.x < you.x ? -1 : 1;
+    const [tx, ty] = rodTip(you.id, you.fishing?.frame ?? 1);
+    const tip = { x: you.x + side * tx, y: you.y + ty };
     const casting = stage === "cast" ? time / CAST : 1;
-    // the rod swings back and then forward as the line goes out
-    const swing = stage === "cast" ? Math.sin(Math.PI * Math.min(1, casting * 1.6)) * -24 : stage === "reel" ? -14 : stage === "bite" ? Math.sin(time * 30) * 3 : 0;
-    const tip = { x: hand.x + reach[0] + side * swing * 0.6, y: hand.y + reach[1] + swing };
-
-    ctx.lineCap = "round";
-    ctx.strokeStyle = "#3a2412";
-    ctx.lineWidth = 5;
-    ctx.beginPath();
-    ctx.moveTo(hand.x, hand.y);
-    ctx.lineTo(tip.x, tip.y);
-    ctx.stroke();
-    ctx.strokeStyle = "#b8823f";
-    ctx.lineWidth = 2;
-    ctx.stroke();
 
     // where the end of the line is
     let end = { x: target.x, y: target.y };
@@ -100,7 +91,7 @@ export function createFishing(onCatch: () => void = () => {}) {
     else if (stage === "bite") end.y += Math.floor(time * 10) % 2 ? 6 : 1;
     else if (stage === "reel") {
       const k = time / REEL;
-      end = { x: target.x + (hand.x - target.x) * k, y: target.y + (hand.y - target.y) * k - Math.sin(Math.PI * k) * 70 };
+      end = { x: target.x + (tip.x - target.x) * k, y: target.y + (tip.y + 26 - target.y) * k - Math.sin(Math.PI * k) * 70 };
     } else end = { x: tip.x, y: tip.y + 26 };
 
     ctx.strokeStyle = "rgba(255,255,255,.85)";
@@ -148,8 +139,7 @@ export function createFishing(onCatch: () => void = () => {}) {
       const you = angler;
       const target = spot;
       if (!you || !target) return [];
-      // behind you when you face away from the screen
-      return [{ y: you.y + (target.dir === 2 ? -1 : 1), draw: (ctx) => draw(ctx, you, target) }];
+      return [{ y: you.y + 1, draw: (ctx) => draw(ctx, you, target) }];
     },
   };
 }

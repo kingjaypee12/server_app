@@ -4,8 +4,9 @@ import { commands, toMessage } from "../services/tauri/commands";
 import { useActivityStore } from "./activity";
 import { APP_ACTIONS, APP_CONTEXT, APP_HELP, runAppAction } from "./teamApp";
 import { DEFAULT_PROMPTS } from "./teamPrompts";
+import { RESEARCH_CONTEXT, RESEARCH_PROMPTS } from "./teamResearch";
+import { useTownsStore, type TownId } from "./towns";
 
-const KEY = "serverapp.agents";
 const DEFAULT_STEP_ROUNDS = 40;
 const DEFAULT_TASK_ROUNDS = 150;
 /** Same action this many times in a row, or this many errors in a row, means the agent is stuck. */
@@ -39,7 +40,6 @@ export const ALL_TOOLS: { id: Tool; label: string; hint: string }[] = [
   { id: "http_probe", label: "Probe localhost", hint: "GET requests to localhost and your sites" },
   { id: "serverapp", label: "Use ServerApp", hint: "See services and sites, read logs, start and run them (asks first)" },
 ];
-const BUILT_IN = ["lead", "frontend", "backend", "devops", "testing", "security"];
 
 export interface AgentDef {
   id: AgentId;
@@ -51,7 +51,7 @@ export interface AgentDef {
   primary: ModelRef;
   fallback: ModelRef;
   tools: Tool[];
-  /** Created by the user (can be deleted and fully edited), as opposed to the six built-in positions. */
+  /** Created by the user (can be deleted and fully edited), as opposed to the built-in positions. */
   custom?: boolean;
   /** Set on a short-lived helper: the agent that started it, and whose avatar it borrows. */
   helperOf?: AgentId;
@@ -66,14 +66,16 @@ const FILE_TOOLS: Tool[] = ["list_dir", "read_file", "write_file", "run_cmd", "s
 
 /** A built-in agent's job title once you have given it a name of your own; otherwise empty. */
 export function positionOf(a: AgentDef): string {
-  const position = DEFAULT_AGENTS.find((d) => d.id === a.id)?.label;
+  if (a.custom) return "";
+  // the only id two towns share is the Lead's, and its title is the same in both
+  const position = [...DEFAULT_AGENTS, ...RESEARCH_AGENTS].find((d) => d.id === a.id)?.label;
   return position && position !== a.label ? position : "";
 }
 /** How an agent is told who it is. */
 const identity = (a: AgentDef) => (positionOf(a) ? `Your name is ${a.label}. You are the ${positionOf(a)} agent.` : `You are the ${a.label} agent.`);
 const NAME_OK = /^[\p{L}\p{N} .'_-]{1,30}$/u;
 
-export const DEFAULT_AGENTS: AgentDef[] = [
+const DEFAULT_AGENTS: AgentDef[] = [
   { id: "lead", prompt: DEFAULT_PROMPTS.lead, label: "Lead", role: "Project lead. Breaks a request into steps and assigns each to the right specialist.", primary: LOCAL, fallback: CLOUD, tools: ["list_dir", "read_file", "serverapp"] },
   { id: "frontend", prompt: DEFAULT_PROMPTS.frontend, label: "Frontend", role: "Front-end developer: HTML, CSS, JavaScript/TypeScript, Vue/React, accessibility, responsive UI.", primary: LOCAL, fallback: CLOUD, tools: FILE_TOOLS },
   { id: "backend", prompt: DEFAULT_PROMPTS.backend, label: "Backend", role: "Back-end developer: APIs, databases, auth, PHP/Laravel, Node, Python, validation and error handling.", primary: LOCAL, fallback: CLOUD, tools: FILE_TOOLS },
@@ -88,6 +90,15 @@ export const DEFAULT_AGENTS: AgentDef[] = [
     fallback: LOCAL,
     tools: ["list_dir", "read_file", "http_probe", "run_cmd"],
   },
+];
+
+const RESEARCH_TOOLS: Tool[] = ["list_dir", "read_file", "write_file"];
+const RESEARCH_AGENTS: AgentDef[] = [
+  { id: "lead", prompt: RESEARCH_PROMPTS.lead, label: "Lead", role: "Research lead. Breaks a question into steps and assigns each to the right specialist.", primary: LOCAL, fallback: CLOUD, tools: ["list_dir", "read_file"] },
+  { id: "researcher", prompt: RESEARCH_PROMPTS.researcher, label: "Researcher", role: "Researcher: reads the documents and data in the project folder and collects sourced notes.", primary: LOCAL, fallback: CLOUD, tools: RESEARCH_TOOLS },
+  { id: "analyst", prompt: RESEARCH_PROMPTS.analyst, label: "Analyst", role: "Analyst: compares sources, finds patterns, weighs options and draws conclusions.", primary: LOCAL, fallback: CLOUD, tools: RESEARCH_TOOLS },
+  { id: "fact-checker", prompt: RESEARCH_PROMPTS["fact-checker"], label: "Fact Checker", role: "Fact checker: tests claims against the source files and reports problems; does not change documents.", primary: LOCAL, fallback: CLOUD, tools: ["list_dir", "read_file"] },
+  { id: "writer", prompt: RESEARCH_PROMPTS.writer, label: "Writer", role: "Writer: turns the findings into a clear report or summary file.", primary: LOCAL, fallback: CLOUD, tools: RESEARCH_TOOLS },
 ];
 
 /** Only the Lead may look around the computer to find a project. */
@@ -130,6 +141,66 @@ export interface Approval {
   agent: string;
   detail: string;
 }
+
+/** What makes one town's team different from another's. */
+interface TownSpec {
+  id: TownId;
+  /** Where its settings are kept in this browser profile. */
+  key: string;
+  agents: AgentDef[];
+  context: string;
+  /** Who gets the work when the Lead's plan cannot be read. */
+  standIn: AgentId;
+  /** Teammates named in the examples agents are shown: one to ask, one to hand work to. */
+  examples: { ask: AgentId; assign: AgentId };
+  leadRule: string;
+  planRule: string;
+  /** What the page suggests in the task box, and the starting prompt of a new agent. */
+  placeholder: string;
+  newPrompt: string;
+}
+const TOWN_SPECS: Record<TownId, TownSpec> = {
+  dev: {
+    id: "dev",
+    key: "serverapp.agents",
+    agents: DEFAULT_AGENTS,
+    context: APP_CONTEXT,
+    standIn: "backend",
+    examples: { ask: "backend", assign: "frontend" },
+    leadRule: "Never write code or do front-end, back-end, DevOps, testing or security work yourself",
+    planRule: "Put testing and then security review last when code changed.",
+    placeholder: "Describe what you want built, fixed, tested or audited…",
+    newPrompt: `You are a specialist on a web development team. Describe the job here.
+
+Your scope: what this agent is responsible for.
+
+Standards you follow:
+- Read the existing code and match the project's style before changing anything.
+- Keep changes small and focused on the task.
+- Never put secrets in code.
+When you finish, summarise what you did and anything the team needs to know.`,
+  },
+  research: {
+    id: "research",
+    key: "serverapp.agents.research",
+    agents: RESEARCH_AGENTS,
+    context: RESEARCH_CONTEXT,
+    standIn: "researcher",
+    examples: { ask: "researcher", assign: "researcher" },
+    leadRule: "Never do the research, analysis, fact checking or writing yourself",
+    planRule: "Put fact checking after the analysis, and writing last when the user wants a report.",
+    placeholder: "Ask a question, or describe what you want researched, compared or summarised from the files in the project folder…",
+    newPrompt: `You are a specialist on a research team. Describe the job here.
+
+Your scope: what this agent is responsible for.
+
+Standards you follow:
+- Read the material in the project folder before answering.
+- Name the file behind each important claim, and mark anything unverified.
+- Never invent sources, quotes or figures.
+When you finish, summarise what you found and what is still unknown.`,
+  },
+};
 
 /** Pull the first balanced {...} object out of a model reply (models often wrap JSON in prose or fences). */
 export function extractJson(text: string): Record<string, unknown> | undefined {
@@ -188,10 +259,10 @@ export function chatText(reply: string): string {
   return main ? (obj[main] as string) : readable(obj);
 }
 
-function load(): { agents: AgentDef[]; root: string; autoWrites: boolean; autoApp: boolean; talkModel: string; stepRounds: number; taskRounds: number } {
+function load(spec: TownSpec): { agents: AgentDef[]; root: string; autoWrites: boolean; autoApp: boolean; talkModel: string; stepRounds: number; taskRounds: number } {
   try {
-    const saved = JSON.parse(localStorage.getItem(KEY) ?? "{}");
-    const agents = DEFAULT_AGENTS.map((d) => {
+    const saved = JSON.parse(localStorage.getItem(spec.key) ?? "{}");
+    const agents = spec.agents.map((d) => {
       const s = saved.models?.[d.id];
       const ok = (m: ModelRef | undefined): m is ModelRef =>
         !!m && (m.provider === "ollama" || m.provider === "openrouter") && /^[A-Za-z0-9._:/-]{1,128}$/.test(m.model ?? "");
@@ -203,7 +274,7 @@ function load(): { agents: AgentDef[]; root: string; autoWrites: boolean; autoAp
     const okModel = (m: ModelRef | undefined): m is ModelRef =>
       !!m && (m.provider === "ollama" || m.provider === "openrouter") && /^[A-Za-z0-9._:/-]{1,128}$/.test(m.model ?? "");
     for (const c of Array.isArray(saved.custom) ? saved.custom : []) {
-      if (!c || typeof c.id !== "string" || !/^[a-z0-9-]{1,40}$/.test(c.id) || BUILT_IN.includes(c.id) || agents.some((a) => a.id === c.id)) continue;
+      if (!c || typeof c.id !== "string" || !/^[a-z0-9-]{1,40}$/.test(c.id) || agents.some((a) => a.id === c.id)) continue;
       if (typeof c.label !== "string" || typeof c.prompt !== "string" || !okModel(c.primary) || !okModel(c.fallback)) continue;
       agents.push({ id: c.id, label: c.label.slice(0, 40), role: String(c.role ?? "").slice(0, 200), prompt: c.prompt, primary: c.primary, fallback: c.fallback, tools: (Array.isArray(c.tools) ? c.tools : []).filter(okTool), custom: true });
     }
@@ -218,12 +289,14 @@ function load(): { agents: AgentDef[]; root: string; autoWrites: boolean; autoAp
       taskRounds: int(saved.taskRounds, 10, 1000, DEFAULT_TASK_ROUNDS),
     };
   } catch {
-    return { agents: DEFAULT_AGENTS.map((d) => ({ ...d })), root: "", autoWrites: false, autoApp: false, talkModel: "", stepRounds: DEFAULT_STEP_ROUNDS, taskRounds: DEFAULT_TASK_ROUNDS };
+    return { agents: spec.agents.map((d) => ({ ...d })), root: "", autoWrites: false, autoApp: false, talkModel: "", stepRounds: DEFAULT_STEP_ROUNDS, taskRounds: DEFAULT_TASK_ROUNDS };
   }
 }
 
-export const useTeamStore = defineStore("team", () => {
-  const initial = load();
+const defineTeam = (spec: TownSpec) => defineStore(`team-${spec.id}`, () => {
+  const initial = load(spec);
+  /** How this town's rows are marked in the shared database. DevTown came first, so its rows have no mark. */
+  const saved = (id: string) => (spec.id === "dev" ? id : `${spec.id}/${id}`);
   const agents = ref<AgentDef[]>(initial.agents);
   const root = ref(initial.root);
   const autoWrites = ref(initial.autoWrites);
@@ -265,7 +338,7 @@ export const useTeamStore = defineStore("team", () => {
       try {
         const models = Object.fromEntries(agents.value.map((a) => [a.id, { name: a.label, primary: a.primary, fallback: a.fallback, prompt: a.prompt }]));
         const custom = agents.value.filter((a) => a.custom);
-        localStorage.setItem(KEY, JSON.stringify({ models, custom, root: root.value, autoWrites: autoWrites.value, autoApp: autoApp.value, talkModel: talkModel.value, stepRounds: maxStepRounds.value, taskRounds: maxTaskRounds.value }));
+        localStorage.setItem(spec.key, JSON.stringify({ models, custom, root: root.value, autoWrites: autoWrites.value, autoApp: autoApp.value, talkModel: talkModel.value, stepRounds: maxStepRounds.value, taskRounds: maxTaskRounds.value }));
       } catch {
         /* a convenience only */
       }
@@ -295,7 +368,7 @@ export const useTeamStore = defineStore("team", () => {
   }
 
   function reset(id: AgentId) {
-    const d = DEFAULT_AGENTS.find((a) => a.id === id);
+    const d = spec.agents.find((a) => a.id === id);
     const a = agents.value.find((x) => x.id === id);
     if (d && a) {
       a.prompt = d.prompt;
@@ -307,7 +380,7 @@ export const useTeamStore = defineStore("team", () => {
   /** Slug for a new agent's id: lowercase letters, digits and dashes, unique among all agents. */
   function newId(label: string): string {
     const base = label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 30) || "agent";
-    let id = BUILT_IN.includes(base) ? `${base}-2` : base;
+    let id = [...DEFAULT_AGENTS, ...RESEARCH_AGENTS].some((a) => a.id === base) ? `${base}-2` : base;
     for (let n = 2; agents.value.some((a) => a.id === id); n++) id = `${base}-${n}`;
     return id;
   }
@@ -321,7 +394,7 @@ export const useTeamStore = defineStore("team", () => {
     const existing = agents.value.find((a) => a.id === draft.id);
     const name = draft.label.trim();
     if (!existing?.custom && existing && !NAME_OK.test(name)) return "A name may use up to 30 letters, numbers, spaces and . ' _ -";
-    const taken = agents.value.some((a) => a.id !== draft.id && [a.id, a.label, DEFAULT_AGENTS.find((d) => d.id === a.id)?.label ?? ""].some((n) => n.toLowerCase() === name.toLowerCase()));
+    const taken = agents.value.some((a) => a.id !== draft.id && [a.id, a.label, spec.agents.find((d) => d.id === a.id)?.label ?? ""].some((n) => n.toLowerCase() === name.toLowerCase()));
     // notes and the town follow agents by name, so a name cannot change under running work
     if (existing && existing.label !== name) {
       if (running.value || speaking.value || Object.keys(asides.value).length) return "Wait until the team has finished before renaming.";
@@ -596,7 +669,7 @@ export const useTeamStore = defineStore("team", () => {
     const canDelegate = canTeam && !isLead;
     const others = agents.value.filter((a) => a.id !== "lead").map((a) => a.id);
     const system =
-      `${identity(agent)}\n${agent.prompt.trim()}\n\n${APP_CONTEXT}\n` +
+      `${identity(agent)}\n${agent.prompt.trim()}\n\n${spec.context}\n` +
       `Project folder: ${root.value || "none yet"}.\n` +
       "Read and change files only inside the project folder. Reply with EXACTLY ONE JSON object per turn, no prose.\nAvailable actions:\n" +
       agent.tools.map((t) => TOOL_HELP[t]).join("\n") +
@@ -608,11 +681,11 @@ export const useTeamStore = defineStore("team", () => {
         : "") +
       (canTeam
         ? `You have teammates: ${agents.value.filter((a) => a.id !== agent.id).map((a) => (positionOf(a) ? `${a.id} (${a.label})` : a.id)).join(", ")}. Talk to them like a team:\n` +
-          '{"action":"ask_teammate","to":"backend","question":"..."}  (a quick question only, when they know something you need)\n' +
+          '{"action":"ask_teammate","to":"' + spec.examples.ask + '","question":"..."}  (a quick question only, when they know something you need)\n' +
           (isLead
-            ? '{"action":"assign","to":"frontend","task":"the whole job, with every detail needed"}  (they do the work and report back)\n' +
-              "Your job is only to plan and hand out work. Never write code or do front-end, back-end, DevOps, testing or security work yourself: when the user asks for any of it, use assign.\n"
-            : '{"action":"send_back","to":"backend","problem":"what is wrong and where"}  (when their work has a bug; check it again afterwards)\n')
+            ? '{"action":"assign","to":"' + spec.examples.assign + '","task":"the whole job, with every detail needed"}  (they do the work and report back)\n' +
+              `Your job is only to plan and hand out work. ${spec.leadRule}: when the user asks for any of it, use assign.\n`
+            : '{"action":"send_back","to":"' + spec.examples.ask + '","problem":"what is wrong and where"}  (when their work has a bug; check it again afterwards)\n')
         : "") +
       (agent.consulted === "answer" ? "A teammate is asking you a question. Answer it in the summary of a finish action, in a few short sentences.\n" : "") +
       (agent.consulted === "assign" ? "The Lead handed you a job. Do it, then finish with a short report of what you did.\n" : "") +
@@ -704,7 +777,7 @@ export const useTeamStore = defineStore("team", () => {
         add("tool", `${act.action} ${String(act.path ?? act.command ?? act.url ?? "")}`, agent.label);
         if (act.action === "write_file" || act.action === "run_cmd") {
           const detail = String(act.path ?? act.command ?? "");
-          persist(() => commands.townAddEvent(agent.id, String(act.action), detail));
+          persist(() => commands.townAddEvent(saved(agent.id), String(act.action), detail));
         }
         const result = await runTool(agent, act);
         add("result", result.slice(0, 600), agent.label);
@@ -734,12 +807,12 @@ export const useTeamStore = defineStore("team", () => {
     }
     const prompt =
       "Split the request into ordered steps and assign each to one specialist.\n" +
-      `${APP_CONTEXT}\nSpecialists:\n${JSON.stringify(specialists, null, 1)}\nProject files:\n${listing}\n${memory.length ? `Work already done:\n${recall(10)}\n` : ""}\nRequest: ${request}\n\n` +
-      'Reply with JSON only: {"steps":[{"agent":"frontend","task":"..."}]}. Max 12 steps: use 1 to 4 for a small change, and split a large feature into focused steps that one specialist can finish. Put testing and then security review last when code changed.';
+      `${spec.context}\nSpecialists:\n${JSON.stringify(specialists, null, 1)}\nProject files:\n${listing}\n${memory.length ? `Work already done:\n${recall(10)}\n` : ""}\nRequest: ${request}\n\n` +
+      `Reply with JSON only: {"steps":[{"agent":"${spec.examples.assign}","task":"..."}]}. Max 12 steps: use 1 to 4 for a small change, and split a large feature into focused steps that one specialist can finish. ${spec.planRule}`;
     const data = extractJson(await ask(lead, [{ role: "system", content: lead.prompt.trim() }, { role: "user", content: prompt }]));
     const steps = (Array.isArray(data?.steps) ? data.steps : []) as { agent?: string; task?: string }[];
     const valid = steps.filter((s): s is { agent: AgentId; task: string } => !!s.task && agents.value.some((a) => a.id === s.agent && a.id !== "lead")).slice(0, 12);
-    return valid.length ? valid : [{ agent: "backend", task: request }];
+    return valid.length ? valid : [{ agent: spec.standIn, task: request }];
   }
 
   /** Run the steps from `startIndex`. Returns false if a step paused at a limit (progress is kept for Continue). */
@@ -812,7 +885,7 @@ export const useTeamStore = defineStore("team", () => {
         const label = agents.value.find((a) => a.id === s.agent)!.label;
         if (!notes.value[label]) note(label, "queued", `Step ${i + 1} of ${steps.length}: ${s.task}`);
       }
-      if (await execute(steps, 0, "")) activity.record("success", "Agent team finished a task");
+      if (await execute(steps, 0, "")) activity.record("success", `${useTownsStore().names[spec.id]}: the team finished a task`);
     });
   }
 
@@ -823,7 +896,7 @@ export const useTeamStore = defineStore("team", () => {
     resume.value = undefined;
     add("note", "Continuing from where it paused");
     await guarded(async () => {
-      if (await execute(r.steps, r.index, r.earlier, r.msgs)) activity.record("success", "Agent team finished a task");
+      if (await execute(r.steps, r.index, r.earlier, r.msgs)) activity.record("success", `${useTownsStore().names[spec.id]}: the team finished a task`);
     });
   }
 
@@ -836,7 +909,7 @@ export const useTeamStore = defineStore("team", () => {
   function remember(agent: AgentId, task: string, summary: string) {
     memory.push({ agent, task, summary });
     if (memory.length > 50) memory.shift();
-    persist(() => commands.townAddMemory(agent, task, summary));
+    persist(() => commands.townAddMemory(saved(agent), task, summary));
   }
 
   // ------------------------------------------------------------ the town database
@@ -859,7 +932,7 @@ export const useTeamStore = defineStore("team", () => {
     // a copy now, because the conversation keeps changing while the save is on its way
     const copy = JSON.parse(JSON.stringify(data));
     const id = taskId;
-    persist(() => commands.townSaveTask(id, status, copy));
+    persist(() => commands.townSaveTask(saved(id), status, copy));
   }
 
   interface Saved {
@@ -870,15 +943,15 @@ export const useTeamStore = defineStore("team", () => {
   }
   /** Carry on from what was saved last time: chats, memory and any unfinished task. */
   async function restore() {
-    const saved = (await commands.townLoad()) as Saved | undefined;
-    if (!saved?.messages) return;
+    const rows = (await commands.townLoad(spec.id)) as Saved | undefined;
+    if (!rows?.messages) return;
     const lines: Record<AgentId, ChatLine[]> = {};
-    for (const m of saved.messages) (lines[m.agent] ??= []).push({ from: m.from, text: m.text });
+    for (const m of rows.messages) (lines[m.agent] ??= []).push({ from: m.from, text: m.text });
     chats.value = lines;
-    for (const a of saved.agents) if (a.history?.length) histories.set(a.agent, a.history);
-    memory.splice(0, memory.length, ...saved.memory);
+    for (const a of rows.agents) if (a.history?.length) histories.set(a.agent, a.history);
+    memory.splice(0, memory.length, ...rows.memory);
 
-    const t = saved.task;
+    const t = rows.task;
     const known = (id: AgentId) => agents.value.some((a) => a.id === id);
     if (!t?.data?.msgs || running.value || !t.data.steps.slice(t.data.index).every((s) => known(s.agent))) return;
     const { steps, index, earlier, msgs, request, reason } = t.data;
@@ -897,7 +970,7 @@ export const useTeamStore = defineStore("team", () => {
     add("error", `${why} Press Continue to resume: ${request}`);
   }
   function say(id: AgentId, from: ChatLine["from"], text: string) {
-    persist(() => commands.townAddMessage(id, from, text));
+    persist(() => commands.townAddMessage(saved(id), from, text));
     chats.value = { ...chats.value, [id]: [...(chats.value[id] ?? []), { from, text }] };
   }
   function clearChat(id: AgentId) {
@@ -905,7 +978,7 @@ export const useTeamStore = defineStore("team", () => {
     const rest = { ...chats.value };
     delete rest[id];
     chats.value = rest;
-    persist(() => commands.townClearChat(id));
+    persist(() => commands.townClearChat(saved(id)));
   }
 
   // ------------------------------------------------------------ chatting while the team works
@@ -946,7 +1019,7 @@ export const useTeamStore = defineStore("team", () => {
     const app = agent.tools.includes("serverapp");
     const doing = Object.entries(notes.value).map(([who, n]) => `- ${who}: ${n.phase}, ${n.text}`.slice(0, 300)).join("\n");
     const system =
-      `${identity(agent)}\n${agent.prompt.trim()}\n\n${APP_CONTEXT}\n` +
+      `${identity(agent)}\n${agent.prompt.trim()}\n\n${spec.context}\n` +
       `Project folder: ${root.value || "none yet"}.\n` +
       "You are talking with the user while your teammates are working. Reply with EXACTLY ONE JSON object per turn.\nAvailable actions:\n" +
       files.map((t) => TOOL_HELP[t]).join("\n") +
@@ -1004,7 +1077,7 @@ export const useTeamStore = defineStore("team", () => {
       }
       histories.set(id, msgs);
       const copy = JSON.parse(JSON.stringify(msgs));
-      persist(() => commands.townSaveAgent(id, copy));
+      persist(() => commands.townSaveAgent(saved(id), copy));
       say(id, "agent", answer);
     } catch (e) {
       if (!stale()) say(id, "error", toMessage(e));
@@ -1060,7 +1133,7 @@ export const useTeamStore = defineStore("team", () => {
       {
         role: "system",
         content:
-          `${identity(agent)}\n${agent.prompt.trim()}\n\n${APP_CONTEXT}\nProject folder: ${root.value || "none chosen yet"}.\n` +
+          `${identity(agent)}\n${agent.prompt.trim()}\n\n${spec.context}\nProject folder: ${root.value || "none chosen yet"}.\n` +
           "You are talking with the user and your teammates around a table in the town hall. This is a conversation: answer the user's latest message directly, follow on from what was said before, " +
           "and ask a question back when you need to know more. You cannot use tools here. Speak in plain friendly text, no JSON. State only facts from the status below or the conversation; if you do not know, say so.\n" +
           instruction +
@@ -1187,7 +1260,7 @@ export const useTeamStore = defineStore("team", () => {
         const { outcome, msgs } = await runAgent(agent, text.trim(), "", history, true);
         histories.set(id, msgs);
         const copy = JSON.parse(JSON.stringify(msgs));
-        persist(() => commands.townSaveAgent(id, copy));
+        persist(() => commands.townSaveAgent(saved(id), copy));
         const answer = outcome.done ? outcome.summary || "(no answer)" : `I had to stop. ${outcome.reason}`;
         say(id, "agent", answer);
         note(agent.label, "done", answer);
@@ -1202,11 +1275,18 @@ export const useTeamStore = defineStore("team", () => {
   }
 
   function isEdited(a: AgentDef): boolean {
-    return !a.custom && a.prompt !== (DEFAULT_PROMPTS as Record<string, string>)[a.id];
+    return !a.custom && a.prompt !== spec.agents.find((d) => d.id === a.id)?.prompt;
   }
 
   // without the desktop app there is nothing to restore
   void restore().catch(() => {});
 
-  return { meetingTask, meeting, speaking, meetingOpen, meet, stopMeeting, clearMeeting, actOnMeeting, chats, talk, asides, isBusy, stopAside, clearChat, helpers, maxStepRounds, maxTaskRounds, resume, continueRun, isEdited, saveAgent, removeAgent, agents, root, autoWrites, autoApp, talkModel, visit, keySet, log, running, approval, status, notes, refreshKey, setKey, reset, decide, stop, run };
+  /** What you are typing in the task box, kept while you visit another town. */
+  const draft = ref("");
+
+  return { draft, defaults: spec.agents, placeholder: spec.placeholder, newPrompt: spec.newPrompt, meetingTask, meeting, speaking, meetingOpen, meet, stopMeeting, clearMeeting, actOnMeeting, chats, talk, asides, isBusy, stopAside, clearChat, helpers, maxStepRounds, maxTaskRounds, resume, continueRun, isEdited, saveAgent, removeAgent, agents, root, autoWrites, autoApp, talkModel, visit, keySet, log, running, approval, status, notes, refreshKey, setKey, reset, decide, stop, run };
 });
+
+const teams = { dev: defineTeam(TOWN_SPECS.dev), research: defineTeam(TOWN_SPECS.research) };
+/** A town's team; the town you are looking at unless you name one. Each keeps working while you visit the other. */
+export const useTeamStore = (town: TownId = useTownsStore().active) => teams[town]();

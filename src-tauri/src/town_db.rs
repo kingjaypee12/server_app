@@ -3,6 +3,9 @@
 //!
 //! Every row has a text id and an `updated_at` time, and deletes are marks rather than removals,
 //! so the same rows can later be synced to an online database.
+//!
+//! Several towns share the file. An agent or task id is written as `town/id`; ids without a town
+//! belong to `dev`, the first one, so rows from before there were towns need no conversion.
 
 use crate::paths::AppPaths;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -61,39 +64,50 @@ fn check(value: &str, max: usize) -> Result<()> {
     if value.len() > max { Err("town database: that is too large to store".into()) } else { Ok(()) }
 }
 
-fn rows(db: &Connection, sql: &str, map: impl Fn(&rusqlite::Row) -> rusqlite::Result<Value>) -> Result<Vec<Value>> {
+/// SQL that is true for rows of the town in `?1`, given the column holding the marked id.
+fn in_town(column: &str) -> String {
+    format!("(CASE WHEN instr({column}, '/') > 0 THEN substr({column}, 1, instr({column}, '/') - 1) ELSE 'dev' END) = ?1")
+}
+
+/// The id without its town.
+fn plain(id: String) -> String {
+    id.split_once('/').map(|(_, rest)| rest.to_string()).unwrap_or(id)
+}
+
+fn rows(db: &Connection, sql: &str, town: &str, map: impl Fn(&rusqlite::Row) -> rusqlite::Result<Value>) -> Result<Vec<Value>> {
     let mut statement = db.prepare(sql).map_err(text)?;
-    let found = statement.query_map([], |r| map(r)).map_err(text)?;
+    let found = statement.query_map([town], |r| map(r)).map_err(text)?;
     found.collect::<rusqlite::Result<_>>().map_err(text)
 }
 
-/// Everything the app needs to carry on where it left off.
-pub fn load(paths: &AppPaths) -> Result<Value> {
-    read(&open(paths)?)
+/// Everything one town needs to carry on where it left off.
+pub fn load(paths: &AppPaths, town: &str) -> Result<Value> {
+    read(&open(paths)?, town)
 }
 
-fn read(db: &Connection) -> Result<Value> {
+fn read(db: &Connection, town: &str) -> Result<Value> {
+    let mine = in_town("agent");
     // the newest 500 chat lines, handed over oldest first
-    let mut messages = rows(db, "SELECT agent, sender, text FROM messages WHERE deleted = 0 ORDER BY created_at DESC, rowid DESC LIMIT 500", |r| {
-        Ok(json!({ "agent": r.get::<_, String>(0)?, "from": r.get::<_, String>(1)?, "text": r.get::<_, String>(2)? }))
+    let mut messages = rows(db, &format!("SELECT agent, sender, text FROM messages WHERE deleted = 0 AND {mine} ORDER BY created_at DESC, rowid DESC LIMIT 500"), town, |r| {
+        Ok(json!({ "agent": plain(r.get(0)?), "from": r.get::<_, String>(1)?, "text": r.get::<_, String>(2)? }))
     })?;
     messages.reverse();
-    let agents = rows(db, "SELECT agent, history FROM agent_state", |r| {
+    let agents = rows(db, &format!("SELECT agent, history FROM agent_state WHERE {mine}"), town, |r| {
         let history: Value = serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or(Value::Null);
-        Ok(json!({ "agent": r.get::<_, String>(0)?, "history": history }))
+        Ok(json!({ "agent": plain(r.get(0)?), "history": history }))
     })?;
-    let mut memory = rows(db, "SELECT agent, task, summary FROM memory ORDER BY updated_at DESC, rowid DESC LIMIT 50", |r| {
-        Ok(json!({ "agent": r.get::<_, String>(0)?, "task": r.get::<_, String>(1)?, "summary": r.get::<_, String>(2)? }))
+    let mut memory = rows(db, &format!("SELECT agent, task, summary FROM memory WHERE {mine} ORDER BY updated_at DESC, rowid DESC LIMIT 50"), town, |r| {
+        Ok(json!({ "agent": plain(r.get(0)?), "task": r.get::<_, String>(1)?, "summary": r.get::<_, String>(2)? }))
     })?;
     memory.reverse();
     // only the most recent task can be continued
     let latest: Option<(String, String, String)> = db
-        .query_row("SELECT id, status, data FROM tasks ORDER BY updated_at DESC, rowid DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .query_row(&format!("SELECT id, status, data FROM tasks WHERE {} ORDER BY updated_at DESC, rowid DESC LIMIT 1", in_town("id")), [town], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()
         .map_err(text)?;
     let task = latest
         .filter(|(_, status, _)| status == "running" || status == "paused")
-        .and_then(|(id, status, data)| Some(json!({ "id": id, "status": status, "data": serde_json::from_str::<Value>(&data).ok()? })));
+        .and_then(|(id, status, data)| Some(json!({ "id": plain(id), "status": status, "data": serde_json::from_str::<Value>(&data).ok()? })));
     Ok(json!({ "messages": messages, "agents": agents, "memory": memory, "task": task }))
 }
 
@@ -169,16 +183,33 @@ mod tests {
     fn only_an_unfinished_latest_task_is_restored() {
         let db = open_at(std::path::Path::new(":memory:")).unwrap();
         write_task(&db, "a", "paused", r#"{"index":1}"#).unwrap();
-        assert_eq!(read(&db).unwrap()["task"]["data"]["index"], 1);
+        assert_eq!(read(&db, "dev").unwrap()["task"]["data"]["index"], 1);
         write_task(&db, "a", "done", "{}").unwrap();
-        assert!(read(&db).unwrap()["task"].is_null());
+        assert!(read(&db, "dev").unwrap()["task"].is_null());
+    }
+
+    #[test]
+    fn towns_do_not_see_each_other() {
+        let db = open_at(std::path::Path::new(":memory:")).unwrap();
+        db.execute("INSERT INTO messages VALUES ('1', 'lead', 'you', 'code', 1, 1, 0), ('2', 'research/lead', 'you', 'papers', 2, 2, 0)", []).unwrap();
+        db.execute("INSERT INTO agent_state VALUES ('lead', '[1]', 1), ('research/lead', '[2]', 1)", []).unwrap();
+        db.execute("INSERT INTO memory VALUES ('1', 'lead', 't', 'dev', 1), ('2', 'research/lead', 't', 'research', 2)", []).unwrap();
+        write_task(&db, "a", "paused", r#"{"index":1}"#).unwrap();
+        write_task(&db, "research/b", "running", r#"{"index":2}"#).unwrap();
+        for (town, text, history, summary, id) in [("dev", "code", 1, "dev", "a"), ("research", "papers", 2, "research", "b")] {
+            let loaded = read(&db, town).unwrap();
+            assert_eq!(loaded["messages"], json!([{ "agent": "lead", "from": "you", "text": text }]));
+            assert_eq!(loaded["agents"], json!([{ "agent": "lead", "history": [history] }]));
+            assert_eq!(loaded["memory"], json!([{ "agent": "lead", "task": "t", "summary": summary }]));
+            assert_eq!(loaded["task"]["id"], id);
+        }
     }
 
     #[test]
     fn cleared_messages_are_not_loaded() {
         let db = open_at(std::path::Path::new(":memory:")).unwrap();
         db.execute("INSERT INTO messages VALUES ('1', 'frontend', 'you', 'hi', 1, 1, 0), ('2', 'frontend', 'agent', 'old', 2, 2, 1)", []).unwrap();
-        let loaded = read(&db).unwrap();
+        let loaded = read(&db, "dev").unwrap();
         assert_eq!(loaded["messages"].as_array().unwrap().len(), 1);
         assert_eq!(loaded["messages"][0]["text"], "hi");
     }

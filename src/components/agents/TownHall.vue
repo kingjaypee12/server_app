@@ -229,7 +229,6 @@ onUnmounted(() => {
 }
 .seat img {
   width: 7cqw;
-  image-rendering: pixelated;
 }
 .seat.talking img {
   filter: drop-shadow(0 0 0.8cqw #ffe27a);

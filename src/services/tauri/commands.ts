@@ -91,6 +91,8 @@ export const isTauri = (): boolean =>
 /** Backend errors arrive as plain strings; normalise anything else into text too. */
 export function toMessage(error: unknown): string {
   if (typeof error === "string") return error;
+  // in a plain browser every backend call fails with a message about "invoke" that helps nobody
+  if (!isTauri() && error instanceof TypeError && error.message.includes("invoke")) return "This works only in the ServerApp desktop app, not in a browser preview.";
   if (error instanceof Error) return error.message;
   return "Something went wrong.";
 }
@@ -148,7 +150,7 @@ export const commands = {
   teamWriteFile: (root: string, path: string, content: string) => invoke<string>("team_write_file", { root, path, content }),
   teamRunCmd: (root: string, command: string) => invoke<string>("team_run_cmd", { root, command }),
   teamHttpProbe: (url: string, method: string) => invoke<string>("team_http_probe", { url, method }),
-  townLoad: () => invoke<unknown>("town_load"),
+  townLoad: (town: string) => invoke<unknown>("town_load", { town }),
   townAddMessage: (agent: string, sender: string, text: string) => invoke<void>("town_add_message", { agent, sender, text }),
   townSaveAgent: (agent: string, history: unknown) => invoke<void>("town_save_agent", { agent, history }),
   townClearChat: (agent: string) => invoke<void>("town_clear_chat", { agent }),

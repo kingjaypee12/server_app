@@ -97,8 +97,8 @@ async fn team_http_probe(url: String, method: String, state: tauri::State<'_, Ap
 
 /// Command: the UI tells us whether closing the window should hide it instead of quitting.
 #[tauri::command]
-fn town_load(state: tauri::State<AppState>) -> Result<serde_json::Value, String> {
-    town_db::load(&state.paths)
+fn town_load(town: String, state: tauri::State<AppState>) -> Result<serde_json::Value, String> {
+    town_db::load(&state.paths, &town)
 }
 
 #[tauri::command]

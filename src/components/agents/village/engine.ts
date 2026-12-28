@@ -1,20 +1,25 @@
 /**
- * Renderer and walking for the Agent Village. The drawing code is ported from the
- * village editor's village.html; layout.json and assets.json come from the same place,
- * and the sprites live in public/village.
+ * Renderer and walking for the Agent Village. Each town is a painting, with pieces cut out of it
+ * drawn over it in place so people can walk behind them. The pictures live in public/village.
  */
-import assetsJson from "./assets.json";
-import { makeAvatar } from "./avatars";
-import layoutJson from "./layout.json";
+import { FISHING, fishingRow, PAINTED, paintedCell, type Pose } from "./avatars";
+import type { TownId } from "../../../stores/towns";
+import assetsResearch from "./assetsResearch.json";
+import assetsDev from "./assetsDev.json";
+import { layoutDev } from "./layoutDev";
+import { layoutResearch } from "./layoutResearch";
 
 export interface Asset {
   width: number;
   height: number;
   footprint?: { x: number; y: number; w: number; h: number };
-  frames?: { cellW: number; cellH: number };
+  /** Already in the painted backdrop, and never in front of anyone: it only takes up room. */
+  painted?: boolean;
+  /** A lamp: how far below its top the light sits. */
+  glow?: number;
 }
-/** [asset, centreX, footY, scale] or ['fence', x1, y1, 1, x2, y2]. */
-export type VillageObject = [string, number, number, number, number?, number?];
+/** [asset, centreX, footY, scale] */
+export type VillageObject = [string, number, number, number];
 interface Bridge {
   x: number;
   y: number;
@@ -22,18 +27,34 @@ interface Bridge {
   h: number;
   dir: string;
 }
-interface Layout {
+/** A strip at the edge of the map that leads to the next town. */
+export interface Exit {
+  to: TownId;
+  x: number;
+  y: number;
   w: number;
   h: number;
+  /** Where you come out in the other town; you keep your height on the map. */
+  arriveX: number;
+  side: "left" | "right";
+}
+export interface Layout {
+  w: number;
+  h: number;
+  /** A painting of the whole town. */
+  backdrop: string;
+  /** A sheet of painted animals. */
+  animals: string;
   objects: VillageObject[];
-  sails: { x: number; y: number; scale: number };
   roads: number[][];
+  /** Grass inside the roads: x, y, w, h and, for a garden block that is not walked over, a corner radius. */
   beds: number[][];
+  /** Narrow paths across the garden blocks. */
+  lanes?: number[][];
   water: number[][][];
-  shores: number[][];
   cliffs: number[][];
-  waterfall: number[];
   bridges: Bridge[];
+  exits: Exit[];
 }
 export interface Pt {
   x: number;
@@ -42,14 +63,30 @@ export interface Pt {
 type Ctx = CanvasRenderingContext2D;
 type Images = Record<string, HTMLImageElement>;
 
-export const ASSETS = assetsJson as unknown as Record<string, Asset>;
-export const L = layoutJson as unknown as Layout;
+export const ASSETS = { ...assetsDev, ...assetsResearch } as unknown as Record<string, Asset>;
+const MAPS: Record<TownId, Layout> = {
+  dev: layoutDev,
+  research: layoutResearch,
+};
+/** The map you are on. Only one village is on screen at a time; `useMap` changes it. */
+export let L = MAPS.dev;
+export function useMap(town: TownId) {
+  if (L === MAPS[town]) return;
+  L = MAPS[town];
+  feet = solidFeet();
+  grid = undefined;
+}
 
 export function loadSprites(): Promise<Images> {
   const imgs: Images = {};
+  const names = [...new Set(L.objects.map((o) => o[0]))];
   return Promise.all(
-    Object.keys(ASSETS).map(
-      (name) =>
+    names
+      .filter((name) => !ASSETS[name].painted)
+      .map((name) => [name, `${name}.png`])
+      .concat([["backdrop", L.backdrop], ["people", PAINTED.file], ["fishing", FISHING.file], ["animals", L.animals]])
+      .map(
+      ([name, file]) =>
         new Promise<void>((ok, no) => {
           const img = new Image();
           img.onload = () => {
@@ -57,7 +94,7 @@ export function loadSprites(): Promise<Images> {
             ok();
           };
           img.onerror = () => no(new Error(`Could not load sprite ${name}`));
-          img.src = `${import.meta.env.BASE_URL}village/${name}.png`;
+          img.src = `${import.meta.env.BASE_URL}village/${file}`;
         }),
     ),
   ).then(() => imgs);
@@ -65,7 +102,6 @@ export function loadSprites(): Promise<Images> {
 
 /** The box a sprite covers. x is its centre and y its foot. */
 export function boxOf(o: VillageObject) {
-  if (o[0] === "fence") return { x: Math.min(o[1], o[4]!) - 6, y: Math.min(o[2], o[5]!) - 31, w: Math.abs(o[4]! - o[1]) + 12, h: Math.abs(o[5]! - o[2]) + 32 };
   const a = ASSETS[o[0]];
   const w = a.width * o[3];
   const h = a.height * o[3];
@@ -74,8 +110,6 @@ export function boxOf(o: VillageObject) {
 /** The part of an object nobody can walk through. */
 function footOf(o: VillageObject) {
   const b = boxOf(o);
-  if (o[0] === "fence") return o[2] === o[5] ? { x: b.x, y: o[2] - 12, w: b.w, h: 12 } : { x: o[1] - 5, y: b.y + 20, w: 10, h: b.h - 20 };
-  if (o[0] === "street_lamp" || o[0] === "banner_blue") return { x: o[1] - 8, y: o[2] - 10, w: 16, h: 10 };
   const f = ASSETS[o[0]].footprint;
   return f && { x: b.x + f.x * o[3], y: b.y + f.y * o[3], w: f.w * o[3], h: f.h * o[3] };
 }
@@ -106,7 +140,7 @@ export function fishingSpot(p: Pt): (Pt & { dir: number }) | undefined {
   const hidden = (x: number, y: number) => L.objects.some((o) => { const b = boxOf(o); return x > b.x - 6 && x < b.x + b.w + 6 && y > b.y - 6 && y < b.y + b.h + 6; });
   const clear = (x: number, y: number) => x >= 8 && x < L.w - 8 && y >= 8 && y < L.h - 8 && inWater(x, y) && !hidden(x, y) && !L.bridges.some((r) => x > r.x - 6 && x < r.x + r.w + 6 && y > r.y - 6 && y < r.y + r.h + 6);
   for (let far = 60; far <= 120; far += 10)
-    for (const [dir, x, y] of [[1, p.x + far, p.y - 4], [3, p.x - far, p.y - 4], [0, p.x + 14, p.y + far], [2, p.x + 14, p.y - far]])
+    for (const [dir, x, y] of [[1, p.x + far, p.y - 4], [3, p.x - far, p.y - 4], [0, p.x + 46, p.y + far], [0, p.x - 46, p.y + far], [2, p.x + 46, p.y - far], [2, p.x - 46, p.y - far], [0, p.x + 14, p.y + far], [2, p.x + 14, p.y - far]])
       if (clear(x, y)) return { x, y, dir };
   return undefined;
 }
@@ -117,7 +151,8 @@ const solidPoint = (x: number, y: number) =>
   y < 8 ||
   y >= L.h ||
   (!onBridge(x, y) && (L.water.some((p) => inPoly(x, y, p)) || L.cliffs.some(([cx, cy, w, h]) => x >= cx && x < cx + w && y >= cy && y < cy + h)));
-const feet = L.objects.map(footOf).filter((f): f is NonNullable<typeof f> => !!f);
+const solidFeet = () => L.objects.map(footOf).filter((f): f is NonNullable<typeof f> => !!f);
+let feet = solidFeet();
 function blocked(x: number, y: number) {
   const l = x - 10;
   const r = x + 10;
@@ -129,6 +164,12 @@ function blocked(x: number, y: number) {
 // ---------------------------------------------------------------- path finding
 
 const CELL = 16;
+const within = (x: number, y: number) => ([rx, ry, w, h]: number[]) => x >= rx && x < rx + w && y >= ry && y < ry + h;
+/** Paved ground, as opposed to grass. */
+export const onRoad = (x: number, y: number) => {
+  const here = within(x, y);
+  return !!L.lanes?.some(here) || (L.roads.some(here) && !L.beds.some((b) => b[4] && here(b)));
+};
 const COLS = Math.floor(L.w / CELL);
 const ROWS = Math.floor(L.h / CELL);
 let grid: Float32Array | undefined; // cost of stepping on a cell, 0 when blocked
@@ -140,7 +181,7 @@ function costs() {
     const { x, y } = centre(i);
     if (blocked(x, y)) continue;
     // roads are cheap, so agents keep to them and only cross grass to reach a door
-    grid[i] = L.roads.some(([rx, ry, w, h]) => x >= rx && x < rx + w && y >= ry && y < ry + h) ? 1 : 3;
+    grid[i] = onRoad(x, y) ? 1 : 3;
   }
   return grid;
 }
@@ -267,6 +308,10 @@ export interface Walker extends Pt {
   walking: boolean;
   id: string; // picks the avatar
   small?: boolean; // helpers are drawn smaller
+  /** What they are doing while they stand still. */
+  pose?: Pose;
+  /** Set while fishing: which picture, and whether the rod points left. */
+  fishing?: { frame: number; left: boolean };
 }
 
 /** Something else to draw, sorted into the scene by its foot. */
@@ -278,107 +323,6 @@ export interface Extra {
 export function createScene(imgs: Images, ctx: Ctx) {
   let seed = 7;
   const rand = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
-  const layer = () => {
-    const c = document.createElement("canvas");
-    c.width = L.w;
-    c.height = L.h;
-    const c2 = c.getContext("2d")!;
-    c2.imageSmoothingEnabled = false;
-    return [c, c2] as const;
-  };
-
-  const [ground, c] = layer();
-  const grass = c.createPattern(imgs.grass_bright, "repeat")!;
-  const cobble = c.createPattern(imgs.cobble_light, "repeat")!;
-  c.fillStyle = grass;
-  c.fillRect(0, 0, L.w, L.h);
-  c.fillStyle = "#7a6a44";
-  for (const [x, y, w, h] of L.roads) c.fillRect(x - 3, y - 3, w + 6, h + 6);
-  c.fillStyle = cobble;
-  for (const [x, y, w, h] of L.roads) c.fillRect(x, y, w, h);
-  for (const [x, y, w, h] of L.beds) {
-    c.fillStyle = "#7a6a44";
-    c.fillRect(x - 3, y - 3, w + 6, h + 6);
-    c.fillStyle = grass;
-    c.fillRect(x, y, w, h);
-  }
-  const inRoad = (x: number, y: number) => L.roads.some((r) => x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]);
-  for (const [x, y, w, h] of [...L.roads, ...L.beds]) {
-    for (let i = 0; i < (w + h) / 5; i++) {
-      const top = rand() < 0.5;
-      const horiz = rand() < w / (w + h);
-      const px = Math.round(horiz ? x + rand() * w : top ? x : x + w);
-      const py = Math.round(horiz ? (top ? y : y + h) : y + rand() * h);
-      if (inRoad(px - 6, py) && inRoad(px + 6, py) && inRoad(px, py - 6) && inRoad(px, py + 6)) continue;
-      c.fillStyle = rand() < 0.5 ? "#5aa828" : "#8fdc38";
-      c.fillRect(px - 2, py - 1, 4, 3);
-      c.fillRect(px - 1, py - 3, 2, 2);
-    }
-  }
-  const cliff = c.createPattern(imgs.cliff_wall, "repeat")!;
-  for (const [x, y, w, h] of L.cliffs) {
-    c.fillStyle = cliff;
-    c.fillRect(x, y, w, h);
-    c.fillStyle = "#4db436";
-    c.fillRect(x, y, w, 8);
-    c.fillStyle = "#4a2e1c";
-    c.fillRect(x, y + h - 4, w, 4);
-  }
-  // cut the water out, then edge it with stones
-  c.save();
-  c.globalCompositeOperation = "destination-out";
-  for (const poly of L.water) {
-    c.beginPath();
-    poly.forEach(([x, y], i) => (i ? c.lineTo(x, y) : c.moveTo(x, y)));
-    c.closePath();
-    c.fill();
-  }
-  c.restore();
-  for (const poly of L.water)
-    for (let i = 0; i < poly.length; i++) {
-      const [ax, ay] = poly[i];
-      const [bx, by] = poly[(i + 1) % poly.length];
-      if ((ax === bx && (ax <= 0 || ax >= L.w)) || (ay === by && (ay <= 0 || ay >= L.h))) continue;
-      const n = Math.ceil(Math.hypot(bx - ax, by - ay) / 11);
-      for (let k = 0; k < n; k++) {
-        const x = Math.round(ax + ((bx - ax) * k) / n);
-        const y = Math.round(ay + ((by - ay) * k) / n);
-        const r = 5 + Math.floor(rand() * 3);
-        c.fillStyle = "#4a3424";
-        c.fillRect(x - r, y - r + 2, r * 2, r * 2 - 2);
-        c.fillStyle = "#a0764c";
-        c.fillRect(x - r + 1, y - r + 2, r * 2 - 2, r * 2 - 5);
-        c.fillStyle = "#c9a374";
-        c.fillRect(x - r + 2, y - r + 2, r, 2);
-        c.fillStyle = "#6fbf2c";
-        c.fillRect(x - r, y - r - 1, r * 2, 4);
-      }
-    }
-  for (const [x, y, w, h] of L.shores) {
-    c.fillStyle = "#4a3424";
-    c.fillRect(x, y - 5, w, h + 5);
-    c.fillStyle = grass;
-    c.fillRect(x, y, w, h);
-  }
-
-  const [bridges, b] = layer();
-  for (const r of L.bridges) {
-    if (r.dir === "stone") {
-      b.fillStyle = "#7a6a44";
-      b.fillRect(r.x - 3, r.y, r.w + 6, r.h);
-      b.fillStyle = b.createPattern(imgs.cobble_light, "repeat")!;
-      b.fillRect(r.x, r.y, r.w, r.h);
-    } else b.drawImage(imgs[r.dir === "h" ? "wood_bridge_h" : "wood_bridge"], r.x, r.y, r.w, r.h);
-  }
-
-  const water = ctx.createPattern(imgs.water_0, "repeat")!;
-  const avatars = new Map<string, HTMLCanvasElement>();
-  function avatar(id: string) {
-    let sheet = avatars.get(id);
-    if (!sheet) avatars.set(id, (sheet = makeAvatar(imgs.citizen, id)));
-    return sheet;
-  }
-
   function sprite(name: string, x: number, y: number, s: number) {
     const a = ASSETS[name];
     const w = Math.round(a.width * s);
@@ -392,25 +336,9 @@ export function createScene(imgs: Images, ctx: Ctx) {
     ctx.fillStyle = gr;
     ctx.fillRect(x - r, y - r, r * 2, r * 2);
   }
-  function fence(o: VillageObject) {
-    const [, x1, y1, , x2, y2] = o as [string, number, number, number, number, number];
-    if (y1 === y2) {
-      const im = imgs.fence_long;
-      for (let x = x1 - 6; x < x2; x += im.width - 6) {
-        const w = Math.min(im.width, x2 + 6 - x);
-        ctx.drawImage(im, 0, 0, w, im.height, x, y1 - im.height + 2, w, im.height);
-      }
-    } else {
-      const im = imgs.fence_vertical;
-      for (let y = y1 - 30; y < y2; y += im.height - 14) {
-        const h = Math.min(im.height, y2 - y);
-        ctx.drawImage(im, 0, 0, im.width, h, x1 - 10, y, im.width, h);
-      }
-    }
-  }
   function object(o: VillageObject, t: number, lit: boolean) {
     const [name, x, y, s] = o;
-    if (name === "fence") return fence(o);
+    if (ASSETS[name].painted) return;
     const box = boxOf(o);
     if (lit) glow(x, y - box.h * 0.4, box.w * 0.85, 0.75);
     sprite(name, x, y, s);
@@ -420,71 +348,50 @@ export function createScene(imgs: Images, ctx: Ctx) {
       glow(x, y - box.h * 0.28, box.w * 0.4, 0.28);
       ctx.globalCompositeOperation = "source-over";
     }
-    if (name === "fountain") {
-      ctx.fillStyle = "#dffaff";
-      for (let i = 0; i < 9; i++) {
-        const k = (t * 1.4 + i / 9) % 1;
-        const side = i % 2 ? 1 : -1;
-        ctx.fillRect(Math.round(x + side * k * (14 + i * 2)), Math.round(y - 100 + k * k * 50), 3, 4);
-      }
-    }
-    if (name === "street_lamp") glow(x, y - 92 * s - 5, 26 + Math.sin(t * 7 + x) * 3, 0.45);
-    if (name === "windmill_tower") {
-      const a = ASSETS.windmill_sails;
-      const scale = L.sails.scale * s;
-      ctx.save();
-      ctx.translate(x + (L.sails.x - 165) * s, y - (232 - L.sails.y) * s);
-      ctx.rotate((Math.floor((t / 12) * 96) / 96) * Math.PI * 2);
-      ctx.drawImage(imgs.windmill_sails, (-a.width * scale) / 2, (-a.height * scale) / 2, a.width * scale, a.height * scale);
-      ctx.restore();
-    }
-    if (name === "blacksmith" && lit) sprite("smoke_f" + (Math.floor(t * 5) % 4), x + box.w * 0.12, box.y + 8, 1.6);
-  }
-  function shadow(o: VillageObject) {
-    const box = boxOf(o);
-    for (const [rx, ry, al] of [[0.53, 17, 0.13], [0.47, 12, 0.17], [0.4, 7, 0.2]]) {
-      ctx.fillStyle = `rgba(30,55,10,${al})`;
-      ctx.beginPath();
-      ctx.ellipse(o[1] + 6, o[2] - 7, box.w * rx, ry, 0, 0, 7);
-      ctx.fill();
-    }
+    if (ASSETS[name].glow) glow(x, y - box.h + ASSETS[name].glow!, 26 + Math.sin(t * 7 + x) * 3, 0.45);
   }
   function walker(w: Walker, t: number) {
-    const fr = ASSETS.citizen.frames!;
-    const k = w.small ? 1.05 : 1.4;
-    const row = w.walking && Math.floor(t * 7) % 2 ? 1 : 0;
     ctx.fillStyle = "rgba(0,0,0,.25)";
     ctx.beginPath();
     ctx.ellipse(w.x, w.y - 1, 16, 6, 0, 0, 7);
     ctx.fill();
-    ctx.drawImage(avatar(w.id), w.dir * fr.cellW, row * fr.cellH, fr.cellW, fr.cellH, Math.round(w.x - (fr.cellW * k) / 2), Math.round(w.y - fr.cellH * k), fr.cellW * k, fr.cellH * k);
+    const cell = paintedCell(w, t);
+    const h = w.small ? 50 : 66;
+    const pw = (h * PAINTED.w) / PAINTED.h;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.save();
+    ctx.translate(w.x, w.y);
+    if (w.fishing ? w.fishing.left : cell.flip) ctx.scale(-1, 1);
+    if (w.fishing) {
+      const k = h / PAINTED.h;
+      ctx.drawImage(imgs.fishing, w.fishing.frame * FISHING.w, fishingRow(w.id), FISHING.w, FISHING.h, (-FISHING.w * k) / 2, -FISHING.h * k, FISHING.w * k, FISHING.h * k);
+    } else ctx.drawImage(imgs.people, cell.x, cell.y, PAINTED.w, PAINTED.h, -pw / 2, -h, pw, h);
+    ctx.restore();
+    ctx.imageSmoothingEnabled = false;
   }
 
-  const houses = L.objects.filter((o) => /^(house_|shop|inn|blacksmith|town_hall)/.test(o[0]));
+  // glints on the painted water, away from the bridges and anything standing in front of it
+  const glints: Pt[] = [];
+  for (let i = 0; i < 4000 && glints.length < 70; i++) {
+    const p = { x: rand() * L.w, y: rand() * L.h };
+    if (inWater(p.x, p.y) && inWater(p.x + 12, p.y) && !onBridge(p.x, p.y) && !onBridge(p.x + 12, p.y)) glints.push(p);
+  }
+  function painting(t: number) {
+    ctx.drawImage(imgs.backdrop, 0, 0, L.w, L.h);
+    glints.forEach((p, i) => {
+      const k = Math.sin(t * 1.3 + i * 2.4);
+      if (k <= 0) return;
+      ctx.fillStyle = `rgba(235,252,255,${k * 0.55})`;
+      ctx.fillRect(p.x + Math.sin(t * 0.6 + i) * 4, p.y, 5 + (i % 3) * 3, 1.5);
+    });
+  }
 
   /** Draw one frame. `lit` holds the objects whose building has someone working in it. */
   return function draw(t: number, walkers: Walker[], lit: Set<VillageObject>, extras: Extra[] = []) {
     ctx.imageSmoothingEnabled = false;
-    ctx.save();
-    ctx.translate(0, Math.floor(t * 14) % 32);
-    ctx.fillStyle = water;
-    ctx.fillRect(0, -32, L.w, L.h + 32);
-    ctx.restore();
-    ctx.fillStyle = "#9ff0ff";
-    for (let i = 0; i < 90; i++) {
-      const side = i % 2;
-      const x = side ? 1430 + ((i * 37) % 90) : (i * 131 + t * 22) % L.w;
-      const y = side ? (i * 89 + t * 34) % L.h : 960 + ((i * 17) % 46);
-      if ((t * 2 + i) % 5 < 3) ctx.fillRect(Math.round(x), Math.round(y), side ? 3 : 10, side ? 10 : 3);
-    }
-    ctx.drawImage(ground, 0, 0);
-    const [wx, wy, ww, wh] = L.waterfall;
-    ctx.drawImage(imgs.waterfall, wx, wy, ww, wh);
-    ctx.fillStyle = "#f0ffff";
-    for (let i = 0; i < 14; i++) ctx.fillRect(wx - 4 + ((i * 23) % (ww + 4)), wy + wh - 6 + ((Math.floor(t * 7) + i) % 3) * 3, 7, 4);
-    ctx.drawImage(bridges, 0, 0);
-    for (const o of houses) shadow(o);
-    const list = L.objects.map((o) => ({ y: o[0] === "fence" ? Math.max(o[2], o[5]!) : o[2], f: () => object(o, t, lit.has(o)) }));
+    painting(t);
+    const list = L.objects.map((o) => ({ y: o[2], f: () => object(o, t, lit.has(o)) }));
     for (const w of walkers) list.push({ y: w.y, f: () => walker(w, t) });
     for (const e of extras) list.push({ y: e.y, f: () => e.draw(ctx) });
     list.sort((p, q) => p.y - q.y).forEach((i) => i.f());

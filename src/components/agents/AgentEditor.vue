@@ -1,28 +1,19 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import BaseButton from "../common/BaseButton.vue";
-import { ALL_TOOLS, DEFAULT_AGENTS, type AgentDef, type Tool } from "../../stores/team";
-import { DEFAULT_PROMPTS } from "../../stores/teamPrompts";
+import { ALL_TOOLS, useTeamStore, type AgentDef, type Tool } from "../../stores/team";
 
 /** Edit a built-in position (prompt and models) or create and edit a custom agent. Works on a copy until Save. */
 const props = defineProps<{ open: boolean; agent?: AgentDef; error?: string }>();
 const emit = defineEmits<{ save: [AgentDef]; remove: [string]; close: [] }>();
 
-const NEW_PROMPT = `You are a specialist on a web development team. Describe the job here.
-
-Your scope: what this agent is responsible for.
-
-Standards you follow:
-- Read the existing code and match the project's style before changing anything.
-- Keep changes small and focused on the task.
-- Never put secrets in code.
-When you finish, summarise what you did and anything the team needs to know.`;
+const team = useTeamStore();
 
 const blank = (): AgentDef => ({
   id: "",
   label: "",
   role: "",
-  prompt: NEW_PROMPT,
+  prompt: team.newPrompt,
   primary: { provider: "ollama", model: "qwen2.5-coder:7b" },
   fallback: { provider: "openrouter", model: "openrouter/free" },
   tools: ["list_dir", "read_file"],
@@ -33,7 +24,7 @@ const draft = ref<AgentDef>(blank());
 const dialog = ref<HTMLDialogElement | null>(null);
 const isNew = computed(() => !props.agent);
 const isCustom = computed(() => draft.value.custom === true);
-const builtIn = computed(() => DEFAULT_AGENTS.find((d) => d.id === draft.value.id));
+const builtIn = computed(() => team.defaults.find((d) => d.id === draft.value.id));
 
 watch(
   () => props.open,
@@ -55,7 +46,7 @@ function toggleTool(id: Tool, on: boolean) {
 function restore() {
   const d = builtIn.value;
   if (!d) return;
-  draft.value.prompt = DEFAULT_PROMPTS[d.id as keyof typeof DEFAULT_PROMPTS];
+  draft.value.prompt = d.prompt;
   draft.value.primary = { ...d.primary };
   draft.value.fallback = { ...d.fallback };
 }

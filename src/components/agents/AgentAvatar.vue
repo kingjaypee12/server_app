@@ -15,6 +15,6 @@ watch(
 
 <template>
   <div class="grid h-12 w-10 shrink-0 place-items-center overflow-hidden rounded-lg bg-accent-lime-soft" aria-hidden="true">
-    <img v-if="src" :src="src" alt="" class="h-11 w-auto [image-rendering:pixelated]" />
+    <img v-if="src" :src="src" alt="" class="h-11 w-auto" />
   </div>
 </template>

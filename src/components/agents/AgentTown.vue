@@ -3,7 +3,8 @@ import { Maximize2, Minimize2, Users } from "lucide-vue-next";
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
 import { positionOf, useTeamStore } from "../../stores/team";
 import type { AgentDef, AgentNote, Phase } from "../../stores/team";
-import { boxOf, canStand, createScene, findPath, follow, L, loadSprites, nearestFree, type Pt, type VillageObject, type Walker } from "./village/engine";
+import { useTownsStore, type TownId } from "../../stores/towns";
+import { boxOf, canStand, createScene, findPath, follow, L, loadSprites, nearestFree, useMap, type Exit, type Pt, type VillageObject, type Walker } from "./village/engine";
 import { createFishing } from "./village/fishing";
 import { createForage } from "./village/forage";
 import { createGreetings } from "./village/greetings";
@@ -14,7 +15,11 @@ const emit = defineEmits<{ talk: [agent: AgentDef] }>();
 
 /** Approvals are asked on the page behind, so full screen has to show them too. */
 const team = useTeamStore();
-const full = ref(false);
+const towns = useTownsStore();
+const here = towns.active;
+useMap(here); // before anything below looks at the map
+const arrival = towns.takeArrival();
+const full = ref(arrival?.full ?? false);
 async function toggleFull() {
   full.value = !full.value;
   await nextTick();
@@ -26,7 +31,7 @@ function escape(e: KeyboardEvent) {
 onMounted(() => window.addEventListener("keydown", escape));
 onUnmounted(() => window.removeEventListener("keydown", escape));
 
-/** World units per second. The village is 1536 x 1024. */
+/** World units per second. A village is 1536 wide. */
 const SPEED = 170;
 
 interface Site {
@@ -39,26 +44,37 @@ interface Site {
   owner?: string; // agent id
 }
 
-/** A building in the village, found by sprite name so an edited layout.json still works. */
+/** A building in the village, found by the name of its piece. */
 function site(key: string, sprite: string, label: string, sub?: string, owner?: string): Site {
   const object = L.objects.find((o) => o[0] === sprite);
   const spot = object ? { x: object[1], y: object[2] + 16 } : { x: L.w / 2, y: L.h / 2 };
   return { key, label, sub, object, spot, owner };
 }
-const HOMES: Record<string, Site> = {
-  lead: site("hall", "town_hall", "Town Hall", "Lead", "lead"),
-  frontend: site("home:frontend", "house_red", "Frontend", undefined, "frontend"),
-  backend: site("home:backend", "house_green", "Backend", undefined, "backend"),
-  devops: site("home:devops", "inn", "DevOps", undefined, "devops"),
-  testing: site("home:testing", "house_purple", "Testing", undefined, "testing"),
-  security: site("home:security", "market_blue", "Security", undefined, "security"),
+const HALL = site("hall", here === "dev" ? "dev/town_hall" : "research/hall", "Town Hall", "Lead", "lead");
+const TOWN_HOMES: Record<TownId, Record<string, Site>> = {
+  dev: {
+    lead: HALL,
+    frontend: site("home:frontend", "dev/house_red", "Frontend", undefined, "frontend"),
+    backend: site("home:backend", "dev/house_green", "Backend", undefined, "backend"),
+    devops: site("home:devops", "dev/inn", "DevOps", undefined, "devops"),
+    testing: site("home:testing", "dev/house_purple", "Testing", undefined, "testing"),
+    security: site("home:security", "dev/stall_blue", "Security", undefined, "security"),
+  },
+  research: {
+    lead: HALL,
+    researcher: site("home:researcher", "research/observatory", "Researcher", undefined, "researcher"),
+    analyst: site("home:analyst", "research/house_purple", "Analyst", undefined, "analyst"),
+    "fact-checker": site("home:fact-checker", "research/house_orange", "Fact Checker", undefined, "fact-checker"),
+    writer: site("home:writer", "research/house_green", "Writer", undefined, "writer"),
+  },
 };
+const HOMES = TOWN_HOMES[here];
 const PLACES: Record<string, Site> = {
-  hall: HOMES.lead,
-  library: site("library", "shop_purple", "Library", "reading files"),
-  workshop: site("workshop", "blacksmith", "Workshop", "writing files"),
-  control: site("control", "windmill_tower", "Control mill", "running commands"),
-  gate: { key: "gate", label: "Gate", sub: "checking sites", spot: { x: 341, y: 972 } },
+  hall: HALL,
+  library: site("library", here === "dev" ? "dev/shop" : "research/library", "Library", "reading files"),
+  workshop: site("workshop", here === "dev" ? "dev/workshop" : "research/forge", "Workshop", "writing files"),
+  control: site("control", here === "dev" ? "dev/windmill" : "research/windmill", "Control mill", "running commands"),
+  gate: here === "research" ? site("gate", "research/gate", "Gate", "checking sites") : { key: "gate", label: "Gate", sub: "checking sites", spot: { x: 341, y: 972 } },
 };
 /** Custom agents have no building; they wait around the town square. */
 const SQUARE: Pt[] = [[660, 450], [876, 450], [660, 610], [876, 610], [700, 362], [836, 362], [590, 362], [946, 362], [590, 666], [946, 666], [420, 362], [1116, 666]].map(([x, y]) => ({ x, y }));
@@ -175,7 +191,11 @@ watch(
         else actor.path = findPath(actor, to);
       }
     });
-    for (const k of [...actors.keys()]) if (!props.agents.some((a) => a.label === k)) actors.delete(k);
+    for (const [k, gone] of [...actors])
+      if (!props.agents.some((a) => a.label === k)) {
+        life.hobbies.stop(gone);
+        actors.delete(k);
+      }
     publish();
   },
   { immediate: true },
@@ -186,7 +206,7 @@ const MY_SPEED = 260;
 /** How close you must stand to an agent to talk. */
 const REACH = 90;
 const KEYS: Record<string, [number, number]> = { a: [-1, 0], arrowleft: [-1, 0], d: [1, 0], arrowright: [1, 0], w: [0, -1], arrowup: [0, -1], s: [0, 1], arrowdown: [0, 1] };
-const start = nearestFree({ x: 768, y: 668 });
+const start = nearestFree(arrival ?? { x: 768, y: 668 });
 const me: Actor = { ...start, path: [], target: start, dir: 0, walking: false, id: "you" };
 const myPos = shallowRef<Pt>({ ...start });
 const held = new Set<string>();
@@ -332,6 +352,20 @@ function greet() {
   }
   greetings.wave(me, them);
 }
+/** Over the bridge to the next town. */
+function crossOver() {
+  const e = L.exits.find((x) => me.x >= x.x && me.x < x.x + x.w && me.y >= x.y && me.y < x.y + x.h);
+  if (e) towns.travel(e.to, { x: e.arriveX, y: me.y, full: full.value });
+  return !!e;
+}
+function leaveFor(e: Exit) {
+  meeting = undefined;
+  town.value?.focus({ preventScroll: true });
+  // the closer of the two bridges
+  const ys = L.bridges.filter((b) => b.dir === "h").map((b) => b.y + b.h / 2);
+  walkTo({ x: e.x + e.w / 2, y: ys.reduce((a, b) => (Math.abs(b - me.y) < Math.abs(a - me.y) ? b : a)) });
+}
+onMounted(() => arrival && town.value?.focus({ preventScroll: true }));
 function step(dt: number): boolean {
   let moved = false;
   for (const agent of props.agents) {
@@ -339,26 +373,30 @@ function step(dt: number): boolean {
     if (!a) continue;
     const phase = props.notes[agent.label]?.phase;
     const busy = phase === "working" || phase === "waiting" || phase === "paused" || !!agent.helperOf;
+    if (busy) life.hobbies.stop(a);
     if (busy && a.roaming) {
       // back to work
       a.roaming = false;
       a.path = findPath(a, a.target);
     } else if (!busy && !reduced) {
-      // stop for a chat when you come near
+      const doing = life.hobbies.active(a);
+      if (doing) life.hobbies.step(dt, a);
+      // stop for a chat when you come near, but never put down the fishing rod for it
       if (Math.hypot(a.x - me.x, a.y - me.y) <= REACH * 1.3) {
         if (a.roaming && a.path.length) {
           a.path = [];
           a.walking = false;
           a.dir = 0;
+          life.hobbies.stop(a);
         }
         a.rest = 3;
-      } else if (!a.path.length) {
+      } else if (!a.path.length && !doing) {
         a.rest = (a.rest ?? 2 + Math.random() * 8) - dt;
         if (a.rest <= 0) {
           a.rest = 4 + Math.random() * 10;
           a.roaming = true;
           // now and then they go back to their own door
-          a.path = findPath(a, Math.random() < 0.3 ? a.target : roadSpot(a.target, STROLL), true);
+          if (!life.hobbies.start(a)) a.path = findPath(a, Math.random() < 0.3 ? a.target : roadSpot(a.target, STROLL), true);
         }
       }
     }
@@ -383,6 +421,7 @@ function frame(ts: number) {
   if (step(dt)) publish();
   if (stepMe(dt)) myPos.value = { x: me.x, y: me.y };
   else if (!held.size) me.walking = false;
+  if (crossOver()) return cancelAnimationFrame(raf);
   arrive();
   if (!reduced) {
     life.step(dt, me);
@@ -391,14 +430,23 @@ function frame(ts: number) {
   greetings.step(dt, [...actors.values()]);
   forage.step(dt);
   lookAround();
+  setPoses();
   draw(reduced ? 0 : ts / 1000);
 }
-const draw = (t: number) => scene?.(t, [...actors.values(), ...life.walkers, me], lit.value, [...life.extras(t), ...fishing.extras(), ...greetings.extras(t), ...forage.extras()]);
+/** Waving, talking, picking and feeding show in how people stand. */
+function setPoses() {
+  for (const w of life.walkers) w.pose = greetings.waving(w) ? "wave" : life.hobbies.pose(w);
+  for (const [label, a] of actors) a.pose = greetings.waving(a) ? "wave" : props.visit && (label === props.visit.who || label === props.visit.to) ? "talk" : life.hobbies.pose(a);
+  me.pose = forage.doing() ?? (greetings.waving(me) ? "wave" : undefined);
+}
+let animalSheet: HTMLImageElement; // set before the scene is
+const draw = (t: number) => scene?.(t, [...actors.values(), ...life.walkers, me], lit.value, [...life.extras(t, animalSheet), ...fishing.extras(), ...greetings.extras(t), ...forage.extras()]);
 onMounted(async () => {
   try {
     const imgs = await loadSprites();
     const ctx = canvas.value?.getContext("2d");
     if (gone || !ctx) return;
+    animalSheet = imgs.animals;
     scene = createScene(imgs, ctx);
     draw(0);
     raf = requestAnimationFrame(frame);
@@ -502,6 +550,10 @@ const summary = computed(() => figures.value.map((f) => `${f.agent.label}: ${f.p
         <!-- the hall's door: step inside to the meeting table -->
         <button v-if="hallDoor" type="button" class="tag" :style="{ position: 'absolute', ...hallDoor, transform: 'translate(-50%, -50%)', zIndex: 25, fontSize: `max(9px, ${u(18)})` }" @click="team.meetingOpen = true">Enter hall</button>
 
+        <button v-for="e in L.exits" :key="e.to" type="button" class="tag" :style="{ position: 'absolute', [e.side]: '0.5%', top: pct(514, L.h), zIndex: 25, fontSize: `max(9px, ${u(18)})` }" @click="leaveFor(e)">
+          {{ e.side === "right" ? `${towns.names[e.to]} →` : `← ${towns.names[e.to]}` }}
+        </button>
+
         <div class="figure me" :style="{ left: pct(myPos.x, L.w), top: pct(myPos.y, L.h), zIndex: 30 }">
           <span class="tag you" :style="{ fontSize: `max(9px, ${u(18)})` }">You</span>
         </div>
@@ -532,7 +584,7 @@ const summary = computed(() => figures.value.map((f) => `${f.agent.label}: ${f.p
         </div>
       </div>
     </div>
-    <p v-if="!full" class="mt-2 text-xs text-text-secondary">Agents walk to the Library to read, the Workshop to write, the Control mill to run commands, the Gate to check sites, and the Town Hall when they need your approval. Move your villager with WASD, the arrow keys or a click, then press E to talk or G to wave hello. Press H by a tree, bush or garden patch to harvest, and F near the cats, dog or birds to feed them. Waving, harvesting and feeding are free: they ask no model. Clicking an agent or their house walks you there. Teammates walk over to each other to talk. Agents with nothing to do take a stroll, and stop when you come near.</p>
+    <p v-if="!full" class="mt-2 text-xs text-text-secondary">Agents walk to the Library to read, the Workshop to write, the Control mill to run commands, the Gate to check sites, and the Town Hall when they need your approval. Move your villager with WASD, the arrow keys or a click, then press E to talk or G to wave hello. Press H by a tree, bush or garden patch to harvest, and F near the cats, dog, hens, squirrels or birds to feed them. Waving, harvesting and feeding are free: they ask no model. Clicking an agent or their house walks you there. Teammates walk over to each other to talk. Cross a bridge at the edge of the map to walk to the other town. Agents and neighbours with nothing to do stroll, fish from the bridges or feed the animals; agents stop when you come near.</p>
     <p class="sr-only" role="status" aria-live="polite">{{ summary }}</p>
   </div>
   </Teleport>

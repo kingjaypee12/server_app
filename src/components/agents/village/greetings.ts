@@ -72,6 +72,8 @@ export function createGreetings() {
         }
       started = true;
     },
+    /** Is this one waving right now? */
+    waving: (w: Walker) => showing.some((g) => g.who === w && g.age >= 0),
     /** You wave; whoever is there waves back. */
     wave(you: Walker, them?: Walker) {
       say(you, "👋", pick(HELLOS));
