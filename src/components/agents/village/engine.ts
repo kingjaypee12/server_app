@@ -2,7 +2,7 @@
  * Renderer and walking for the Agent Village. Each town is a painting, with pieces cut out of it
  * drawn over it in place so people can walk behind them. The pictures live in public/village.
  */
-import { FISHING, fishingRow, PAINTED, paintedCell, type Pose } from "./avatars";
+import { createGait, FISHING, fishingRow, PAINTED, paintedCell, type Pose } from "./avatars";
 import type { TownId } from "../../../stores/towns";
 import assetsResearch from "./assetsResearch.json";
 import assetsDev from "./assetsDev.json";
@@ -365,19 +365,22 @@ export function createScene(imgs: Images, ctx: Ctx, turn: () => number = () => 0
     if (name === L.sails.on) sails();
     if (ASSETS[name].glow) glow(x, y - box.h + ASSETS[name].glow!, 26 + Math.sin(t * 7 + x) * 3, 0.45);
   }
+  const gait = createGait();
   function walker(w: Walker, t: number) {
     ctx.fillStyle = "rgba(0,0,0,.25)";
     ctx.beginPath();
     ctx.ellipse(w.x, w.y - 1, 16, 6, 0, 0, 7);
     ctx.fill();
-    const cell = paintedCell(w, t);
     const h = w.small ? 50 : 66;
+    const cell = paintedCell(w, t, gait(w, h * 0.8));
     const pw = (h * PAINTED.w) / PAINTED.h;
+    // standing still they breathe, each at their own moment
+    const breath = w.walking ? 1 : 1 + 0.012 * Math.sin(t * 2.3 + cell.y);
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "high";
     ctx.save();
     ctx.translate(w.x, w.y);
-    if (w.fishing ? w.fishing.left : cell.flip) ctx.scale(-1, 1);
+    ctx.scale((w.fishing ? w.fishing.left : cell.flip) ? -1 : 1, w.fishing ? 1 : breath);
     if (w.fishing) {
       const k = h / PAINTED.h;
       ctx.drawImage(imgs.fishing, w.fishing.frame * FISHING.w, fishingRow(w.id), FISHING.w, FISHING.h, (-FISHING.w * k) / 2, -FISHING.h * k, FISHING.w * k, FISHING.h * k);

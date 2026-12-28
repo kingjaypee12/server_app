@@ -11,7 +11,7 @@ export const layoutResearch: Layout = {
   w: 1536,
   h: 1024,
   backdrop: "research/town.webp",
-  animals: "research/animals.png",
+  animals: "pets.png",
   objects: objects as unknown as VillageObject[],
   sails: { on: "research/windmill", file: "research/sails.png", size: 188, x: 368.8, y: 191.9 },
   // one paved area; the garden blocks leave the streets and the plaza free

@@ -9,7 +9,7 @@ export const layoutDev: Layout = {
   w: 1536,
   h: 1078,
   backdrop: "dev/town.webp",
-  animals: "research/animals.png",
+  animals: "pets.png",
   objects: objects as unknown as VillageObject[],
   sails: { on: "dev/windmill", file: "dev/sails.png", size: 216, x: 181.2, y: 114 },
   roads: [

@@ -3,6 +3,7 @@
  * The animals come from a painted sheet.
  */
 import { createHobbies } from "./hobbies";
+import { createGait } from "./avatars";
 import { findPath, follow, L, nearestFree, onRoad, type Extra, type Pt, type Walker } from "./engine";
 
 /** A random spot on a road, optionally close to somewhere. */
@@ -25,6 +26,8 @@ interface Roamer extends Walker {
   rest: number;
   /** Seconds left enjoying a treat from you. */
   fed: number;
+  /** Seconds since it last lowered its head to eat. */
+  peck: number;
 }
 /** An animal close enough to be given something. */
 export interface Animal {
@@ -40,6 +43,8 @@ interface Bird extends Pt {
   side: number;
   /** Seconds left pecking at your food, during which nothing scares it off. */
   fed: number;
+  /** Seconds since it last lowered its head to eat. */
+  peck: number;
   /** Seconds the current flight takes. */
   airtime: number;
 }
@@ -48,10 +53,10 @@ const rest = (kind: Kind) => (kind === "cat" ? 5 + Math.random() * 12 : kind ===
 
 function roamer(kind: Kind, id: string, speed: number): Roamer {
   const p = roadSpot();
-  return { ...p, kind, id, speed, path: [], dir: 0, walking: false, rest: Math.random() * 3, fed: 0 };
+  return { ...p, kind, id, speed, path: [], dir: 0, walking: false, rest: Math.random() * 3, fed: 0, peck: BOW + Math.random() * 3 };
 }
 
-/** The painted sheet: square cells, everyone facing right. Pets stand or step (0 to 2), and hens and squirrels eat (3); birds stand, peck, then beat their wings. */
+/** The painted sheet: square cells, everyone facing right. Animals stand and swing their tail (0 to 3), walk (4 to 11) or bow to eat (12 to 17); birds stand (0), beat their wings (2 to 4) or bow (12 to 17). */
 const CELL = 120;
 const ROWS: Record<string, number> = { dog: 0, "cat-2": 1, "cat-1": 2, "hen-1": 6, "hen-2": 7, "squirrel-1": 8, "squirrel-2": 9 };
 const DUCK = 3;
@@ -59,6 +64,8 @@ const BLUEBIRD = 4;
 const MALLARD = 5;
 const FLOCK = [DUCK, BLUEBIRD, MALLARD];
 const SIZE: Record<string, number> = { dog: 58, cat: 52, hen: 42, squirrel: 38 };
+/** The ground an animal covers in one full walk, or a squirrel in one leap. */
+const STRIDE: Record<string, number> = { dog: 46, cat: 30, hen: 20, squirrel: 42 };
 /** How far an animal wanders in one go; the others go further. */
 const RANGE: Record<string, number> = { cat: 180, hen: 130, squirrel: 220 };
 function paint(ctx: CanvasRenderingContext2D, sheet: HTMLImageElement, col: number, row: number, x: number, y: number, size: number, left: boolean) {
@@ -70,6 +77,17 @@ function paint(ctx: CanvasRenderingContext2D, sheet: HTMLImageElement, col: numb
   ctx.drawImage(sheet, col * CELL, row * CELL, CELL, CELL, -size / 2, -size, size, size);
   ctx.restore();
 }
+/**
+ * How far down a head is, from 0 to 6, by the seconds since it last started down. It passes through every picture in
+ * between, because swapping two different ones looks like blinking.
+ */
+const BOW = 0.8;
+const bowing = (peck: number) => (peck < BOW ? Math.round(6 * Math.sin((Math.PI * peck) / BOW)) : 0);
+/** Count on while they stand; someone who moves starts again with their head up. */
+function countPeck(a: { peck: number; fed: number }, dt: number, standing: boolean, every: number) {
+  a.peck = standing ? a.peck + dt : BOW;
+  if (a.peck >= (a.fed > 0 ? BOW + 0.1 : every)) a.peck = 0;
+}
 function groundShadow(ctx: CanvasRenderingContext2D, x: number, y: number, r: number, alpha: number) {
   ctx.fillStyle = `rgba(0,0,0,${alpha})`;
   ctx.beginPath();
@@ -78,14 +96,16 @@ function groundShadow(ctx: CanvasRenderingContext2D, x: number, y: number, r: nu
 }
 
 /** Side view, facing right; mirrored when walking left. */
-function drawAnimal(ctx: CanvasRenderingContext2D, a: Roamer, t: number, sheet: HTMLImageElement) {
+function drawAnimal(ctx: CanvasRenderingContext2D, a: Roamer, t: number, sheet: HTMLImageElement, step: number) {
   const little = a.kind === "hen" || a.kind === "squirrel";
   // these peck or nibble now and then, and all the time while there is food
-  const eating = little && Math.floor(t * 3 + ROWS[a.id] * 2) % (a.fed > 0 ? 2 : 6) === 0;
+  const bow = little ? bowing(a.peck) : 0;
   // squirrels bound along
-  const hop = a.kind === "squirrel" && a.walking ? Math.abs(Math.sin(t * 4 * Math.PI)) * 7 : 0;
+  const hop = a.kind === "squirrel" && a.walking ? Math.sin((Math.PI * step) / 8) * 8 : 0;
+  // tails swing slowly, and a dog's faster, above all while it has your attention
+  const swing = Math.floor(t * (a.kind === "dog" ? (a.fed > 0 ? 14 : 7) : 2.5) + ROWS[a.id]) % 4;
   groundShadow(ctx, a.x, a.y, little ? 9 : 14, 0.22);
-  paint(ctx, sheet, a.walking ? 1 + (Math.floor(t * 8) % 2) : eating ? 3 : 0, ROWS[a.id], a.x, a.y - hop, SIZE[a.kind], a.dir === 3);
+  paint(ctx, sheet, a.walking ? 4 + step : bow ? 11 + bow : swing, ROWS[a.id], a.x, a.y - hop, SIZE[a.kind], a.dir === 3);
 }
 
 /** How fast a bird crosses the town, in pixels a second. */
@@ -104,18 +124,19 @@ function drawBird(ctx: CanvasRenderingContext2D, b: Bird, t: number, sheet: HTML
   const dir = b.side > 0 ? 1 : -1;
   // wing frames: raised, level, lowered
   const frame = flying ? [0, 1, 2, 1][Math.floor(t * 11 + b.side * 3) & 3] : -1;
-  const pecking = !flying && Math.floor(t * 3 + b.side * 5) % 7 === 0;
+  const bow = flying ? 0 : bowing(b.peck);
   groundShadow(ctx, b.x, b.y, row === BLUEBIRD ? 8 : 11, 0.2 - high * 0.11);
-  paint(ctx, sheet, flying ? 2 + frame : pecking ? 1 : 0, row, b.x, b.y - high * 42 + bob, row === BLUEBIRD ? 36 : row === MALLARD ? 42 : 46, dir < 0);
+  paint(ctx, sheet, flying ? 2 + frame : bow ? 11 + bow : 0, row, b.x, b.y - high * 42 + bob, row === BLUEBIRD ? 36 : row === MALLARD ? 42 : 46, dir < 0);
 }
 
 export function createLife() {
   const folk = [roamer("folk", "neighbour-anna", 60), roamer("folk", "neighbour-bo", 48), roamer("folk", "neighbour-cleo", 72), roamer("folk", "neighbour-dan", 54)];
   const animals = [roamer("cat", "cat-1", 55), roamer("cat", "cat-2", 45), roamer("dog", "dog", 115), roamer("hen", "hen-1", 38), roamer("hen", "hen-2", 34), roamer("squirrel", "squirrel-1", 130), roamer("squirrel", "squirrel-2", 145)];
+  const gait = createGait();
   const birds: Bird[] = Array.from({ length: 8 }, (_, i) => {
     const flock = i < 4 ? { x: 640, y: 420 } : { x: 900, y: 660 };
     const p = roadSpot(flock, 140);
-    return { ...p, from: p, to: p, flight: 1, wait: Math.random() * 6, side: i % 2 ? 1 : -1, airtime: 1, fed: 0 };
+    return { ...p, from: p, to: p, flight: 1, wait: Math.random() * 6, side: i % 2 ? 1 : -1, airtime: 1, fed: 0, peck: BOW + Math.random() * 2.5 };
   });
 
   /** Head for a new place on the wing. */
@@ -164,7 +185,7 @@ export function createLife() {
     }
     if (a.fed > 0) a.dir = you.x < a.x ? 3 : 1; // looking at you, hoping for more
     a.rest -= dt;
-    if (a.rest > 0) return;
+    if (a.rest > 0 || a.peck < BOW) return; // head up before going anywhere
     a.rest = rest(a.kind);
     // Dan would rather fish than do anything else
     if (a.kind === "folk" && hobbies.start(a, a.id === "neighbour-dan" ? 0.6 : 0.2)) return;
@@ -187,7 +208,7 @@ export function createLife() {
     if (b.fed > 0) return;
     b.wait -= dt;
     const startled = scared.some((p) => Math.hypot(p.x - b.x, p.y - b.y) < 60);
-    if (b.wait > 0 && !startled) return;
+    if ((b.wait > 0 || b.peck < BOW) && !startled) return;
     // a flight worth taking: a short one looks like a hop
     let to = roadSpot(b, 600);
     for (let i = 0; i < 8 && Math.hypot(to.x - b.x, to.y - b.y) < 260; i++) to = roadSpot(b, 600);
@@ -197,9 +218,15 @@ export function createLife() {
 
   return {
     step(dt: number, you: Pt) {
-      for (const a of [...folk, ...animals]) move(a, dt, you);
+      for (const a of [...folk, ...animals]) {
+        move(a, dt, you);
+        countPeck(a, dt, !a.walking, 4);
+      }
       const dog = animals[2];
-      for (const b of birds) fly(b, dt, [you, dog, ...folk]);
+      for (const b of birds) {
+        fly(b, dt, [you, dog, ...folk]);
+        countPeck(b, dt, b.flight >= 1, 3.5);
+      }
     },
     /** The closest hungry animal: a cat, dog, hen or squirrel at your feet, or birds a short way off. */
     nearest(you: Pt): Animal | undefined {
@@ -224,7 +251,7 @@ export function createLife() {
     extras(t: number, sheet: HTMLImageElement): Extra[] {
       return [
         ...hobbies.extras(),
-        ...animals.map((a) => ({ y: a.y, draw: (ctx: CanvasRenderingContext2D) => drawAnimal(ctx, a, t, sheet) })),
+        ...animals.map((a) => ({ y: a.y, draw: (ctx: CanvasRenderingContext2D) => drawAnimal(ctx, a, t, sheet, gait(a, STRIDE[a.kind])) })),
         // birds in the air pass over the roofs
         ...birds.map((b, i) => ({ y: b.flight < 1 ? L.h + 1 : b.y, draw: (ctx: CanvasRenderingContext2D) => drawBird(ctx, b, t, sheet, FLOCK[i % 3]) })),
       ];
