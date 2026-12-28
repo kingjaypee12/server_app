@@ -1323,5 +1323,8 @@ const defineTeam = (spec: TownSpec) => defineStore(`team-${spec.id}`, () => {
 });
 
 const teams = { dev: defineTeam(TOWN_SPECS.dev), research: defineTeam(TOWN_SPECS.research) };
-/** A town's team; the town you are looking at unless you name one. Each keeps working while you visit the other. */
-export const useTeamStore = (town: TownId = useTownsStore().active) => teams[town]();
+/** A town's team; the town you are looking at unless you name one. Each keeps working while you are elsewhere. */
+export function useTeamStore(town?: TownId) {
+  const at = town ?? useTownsStore().active;
+  return teams[at === "capital" ? "dev" : at](); // no team works in the capital
+}

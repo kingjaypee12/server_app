@@ -8,10 +8,10 @@ import { findPath, follow, L, nearestFree, onRoad, type Extra, type Pt, type Wal
 
 /** A random spot on a road, optionally close to somewhere. */
 export function roadSpot(near?: Pt, radius = Infinity): Pt {
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 100; i++) {
     const [x, y, w, h] = L.roads[Math.floor(Math.random() * L.roads.length)];
     const p = { x: x + Math.random() * w, y: y + Math.random() * h };
-    if (!onRoad(p.x, p.y) && L.lanes) continue;
+    if (!onRoad(p.x, p.y) && (L.lanes || L.paved)) continue;
     if (!near || Math.hypot(p.x - near.x, p.y - near.y) <= radius) return nearestFree(p);
   }
   return nearestFree(near ?? { x: L.w / 2, y: L.h / 2 });

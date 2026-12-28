@@ -3,7 +3,7 @@
  * walks to a bridge to fish, or goes to feed an animal. Only animations, so no model is asked.
  */
 import { createFishing } from "./fishing";
-import { boxOf, findPath, fishingSpot, L, nearestFree, type Extra, type Pt, type Walker } from "./engine";
+import { boxOf, bridgeBoxes, findPath, fishingSpot, L, nearestFree, type Extra, type Pt, type Walker } from "./engine";
 import type { Animal } from "./life";
 
 export type Hobbyist = Walker & { path: Pt[]; rest?: number };
@@ -25,7 +25,7 @@ const NEAR = 220;
 /** Places on the bridges to fish from, away from the edge of the map. */
 function banks(): Pt[] {
   const list: Pt[] = [];
-  for (const r of L.bridges)
+  for (const r of bridgeBoxes())
     for (let y = r.y; y <= r.y + r.h; y += 16)
       for (let x = r.x; x <= r.x + r.w; x += 16) {
         const p = nearestFree({ x, y });

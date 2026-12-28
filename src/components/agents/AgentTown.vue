@@ -4,7 +4,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } fr
 import { positionOf, useTeamStore } from "../../stores/team";
 import type { AgentDef, AgentNote, Phase } from "../../stores/team";
 import { useTerminalsStore } from "../../stores/terminals";
-import { useTownsStore, type TownId } from "../../stores/towns";
+import { useTownsStore, type PlaceId } from "../../stores/towns";
 import { boxOf, canStand, createScene, findPath, follow, L, loadSprites, nearestFree, useMap, type Exit, type Pt, type VillageObject, type Walker } from "./village/engine";
 import { createFishing } from "./village/fishing";
 import { createForage } from "./village/forage";
@@ -12,13 +12,13 @@ import { createGreetings } from "./village/greetings";
 import { createLife, roadSpot } from "./village/life";
 import { createMill } from "./village/mill";
 
-const props = defineProps<{ agents: AgentDef[]; notes: Record<string, AgentNote>; chatting?: string; visit?: { who: string; to: string } }>();
+const props = defineProps<{ agents: AgentDef[]; notes: Record<string, AgentNote>; chatting?: string; visit?: { who: string; to: string }; lights?: string[] }>();
 const emit = defineEmits<{ talk: [agent: AgentDef] }>();
 
-/** Approvals are asked on the page behind, so full screen has to show them too. */
-const team = useTeamStore();
 const towns = useTownsStore();
 const here = towns.active;
+/** Approvals are asked on the page behind, so full screen has to show them too. The capital has no team. */
+const team = here === "capital" ? undefined : useTeamStore(here);
 useMap(here); // before anything below looks at the map
 const arrival = towns.takeArrival();
 const full = ref(arrival?.full ?? false);
@@ -33,7 +33,7 @@ function escape(e: KeyboardEvent) {
 onMounted(() => window.addEventListener("keydown", escape));
 onUnmounted(() => window.removeEventListener("keydown", escape));
 
-/** World units per second. A village is 1536 wide. */
+/** World units per second. A town is 1536 wide. */
 const SPEED = 170;
 
 interface Site {
@@ -53,7 +53,8 @@ function site(key: string, sprite: string, label: string, sub?: string, owner?: 
   return { key, label, sub, object, spot, owner };
 }
 const HALL = site("hall", here === "dev" ? "dev/town_hall" : "research/hall", "Town Hall", "Lead", "lead");
-const TOWN_HOMES: Record<TownId, Record<string, Site>> = {
+const TOWN_HOMES: Record<PlaceId, Record<string, Site>> = {
+  capital: {},
   dev: {
     lead: HALL,
     frontend: site("home:frontend", "dev/house_red", "Frontend", undefined, "frontend"),
@@ -99,6 +100,7 @@ const homeOf = (a: AgentDef): Site => {
 /** The buildings with a name sign. Only the ones whose agent exists, plus the shared places. */
 const signs = computed(() => {
   const list: (Site & { agent?: AgentDef })[] = [];
+  if (!team) return list; // the capital hangs up its own
   for (const a of props.agents) if (HOMES[a.id]) list.push({ ...homeOf(a), agent: a });
   list.push(PLACES.library, PLACES.workshop, PLACES.control, PLACES.gate);
   return list;
@@ -145,7 +147,7 @@ const targets = computed(() => {
 
 /** Buildings with someone working in them light up. */
 const lit = computed(() => {
-  const s = new Set<VillageObject>();
+  const s = new Set<VillageObject>(L.objects.filter((o) => props.lights?.includes(o[0])));
   for (const a of props.agents) {
     const ph = props.notes[a.label]?.phase;
     const object = siteOf(a).object;
@@ -208,7 +210,7 @@ const MY_SPEED = 260;
 /** How close you must stand to an agent to talk. */
 const REACH = 90;
 const KEYS: Record<string, [number, number]> = { a: [-1, 0], arrowleft: [-1, 0], d: [1, 0], arrowright: [1, 0], w: [0, -1], arrowup: [0, -1], s: [0, 1], arrowdown: [0, 1] };
-const start = nearestFree(arrival ?? { x: 768, y: 668 });
+const start = nearestFree(arrival ?? L.start ?? { x: 768, y: 668 });
 const me: Actor = { ...start, path: [], target: start, dir: 0, walking: false, id: "you" };
 const myPos = shallowRef<Pt>({ ...start });
 const held = new Set<string>();
@@ -354,20 +356,27 @@ function greet() {
   }
   greetings.wave(me, them);
 }
-/** Over the bridge to the next town. */
+/** Over the bridge to the next place. */
 function crossOver() {
   const e = L.exits.find((x) => me.x >= x.x && me.x < x.x + x.w && me.y >= x.y && me.y < x.y + x.h);
-  if (e) towns.travel(e.to, { x: e.arriveX, y: me.y, full: full.value });
+  if (e) towns.travel(e.to, { x: e.arriveX, y: e.arriveY ?? me.y, full: full.value });
   return !!e;
 }
 function leaveFor(e: Exit) {
   meeting = undefined;
   town.value?.focus({ preventScroll: true });
+  if (e.at) return walkTo(e.at);
   // the closer of the two bridges
   const ys = L.bridges.filter((b) => b.dir === "h").map((b) => b.y + b.h / 2);
   walkTo({ x: e.x + e.w / 2, y: ys.reduce((a, b) => (Math.abs(b - me.y) < Math.abs(a - me.y) ? b : a)) });
 }
-onMounted(() => arrival && town.value?.focus({ preventScroll: true }));
+onMounted(async () => {
+  if (!arrival) return;
+  await nextTick();
+  town.value?.focus({ preventScroll: true });
+  // a town's map lies further down its page than the capital's
+  if (!full.value) town.value?.scrollIntoView({ block: "center" });
+});
 function step(dt: number): boolean {
   let moved = false;
   for (const agent of props.agents) {
@@ -412,7 +421,7 @@ function step(dt: number): boolean {
 /** The control mill turns while an agent's command or a dev server started in ServerApp is running. */
 const mill = createMill();
 const terminals = useTerminalsStore();
-const commandRunning = computed(() => team.commandsRunning > 0 || terminals.tabs.some((t) => t.command && !t.exited));
+const commandRunning = computed(() => !!team?.commandsRunning || terminals.tabs.some((t) => t.command && !t.exited));
 
 const canvas = ref<HTMLCanvasElement>();
 const loadError = ref<string>();
@@ -519,12 +528,31 @@ const signStyle = (s: Site) => {
   const b = s.object ? boxOf(s.object) : undefined;
   // the gate is the south bridge, so its sign stands beside it
   const x = b ? s.spot.x : s.spot.x - 130;
-  const roof = b && (s.object![0] === L.sails.on ? L.sails.y - L.sails.size / 2 - 36 : b.y + b.h * 0.14);
+  const roof = b && (L.sails && s.object![0] === L.sails.on ? L.sails.y - L.sails.size / 2 - 36 : b.y + b.h * 0.14);
   const y = roof === undefined ? s.spot.y - 24 : Math.max(6, roof);
   return { left: pct(x, L.w), top: pct(y, L.h), fontSize: `max(9px, ${u(20)})` };
 };
-const hall = PLACES.hall.object;
+const hall = team && PLACES.hall.object;
 const hallDoor = hall ? { left: pct(boxOf(hall).x + boxOf(hall).w / 2, L.w), top: pct(boxOf(hall).y + boxOf(hall).h * 0.72, L.h) } : undefined;
+const exitStyle = (e: Exit) => ({
+  position: "absolute" as const,
+  ...(e.sign ? { left: pct(e.sign.x, L.w), top: pct(e.sign.y, L.h), transform: "translate(-50%, -50%)" } : { [e.side]: "0.5%", top: pct(514, L.h) }),
+  zIndex: 25,
+  fontSize: `max(9px, ${u(18)})`,
+});
+const exitLabel = (e: Exit) => (e.side === "left" ? `← ${towns.names[e.to]}` : `${towns.names[e.to]} ${e.side === "right" ? "→" : "↓"}`);
+/** Where to hang something on a building of this map, for whoever fills the `map` slot. */
+function building(sprite: string) {
+  const o = L.objects.find((x) => x[0] === sprite)!;
+  const b = boxOf(o);
+  const at = (y: number) => ({ left: pct(b.x + b.w / 2, L.w), top: pct(b.y + b.h * y, L.h) });
+  return { box: boxStyle(o), roof: { ...at(0.1), fontSize: `max(9px, ${u(24)})` }, door: { ...at(0.93), fontSize: `max(9px, ${u(22)})` } };
+}
+function go(to: PlaceId) {
+  const e = L.exits.find((x) => x.to === to);
+  if (e) leaveFor(e);
+}
+defineExpose({ go });
 const summary = computed(() => figures.value.map((f) => `${f.agent.label}: ${f.phase}${f.text ? `, ${f.text}` : ""}`).join(". "));
 </script>
 
@@ -532,12 +560,13 @@ const summary = computed(() => figures.value.map((f) => `${f.agent.label}: ${f.p
   <Teleport to="body" :disabled="!full">
   <div :class="full ? 'fixed inset-0 z-30 overflow-auto bg-app-bg p-3' : 'rounded-card border border-border-subtle bg-panel-bg p-3'">
     <div class="mb-2 flex items-center justify-end gap-2">
-      <div v-if="full && team.approval" class="mr-auto flex min-w-0 items-center gap-2 text-xs" role="alertdialog" aria-label="Approval needed">
+      <div v-if="full && team?.approval" class="mr-auto flex min-w-0 items-center gap-2 text-xs" role="alertdialog" aria-label="Approval needed">
         <span class="truncate" :title="team.approval.detail"><b>{{ team.approval.agent }}</b> needs your approval: <code class="font-mono">{{ team.approval.detail }}</code></span>
         <button type="button" class="size-button bg-accent-lime text-app-bg" @click="team.decide(true)">Allow</button>
         <button type="button" class="size-button border border-border-subtle" @click="team.decide(false)">Deny</button>
       </div>
-      <button type="button" class="size-button flex items-center gap-1.5 border border-accent-lime text-accent-lime" @click="team.meetingOpen = true">
+      <slot name="bar" />
+      <button v-if="team" type="button" class="size-button flex items-center gap-1.5 border border-accent-lime text-accent-lime" @click="team.meetingOpen = true">
         <Users :size="13" aria-hidden="true" /> Town hall meeting
       </button>
       <button type="button" class="size-button flex items-center gap-1.5 border border-border-subtle text-text-secondary hover:text-text-primary" :aria-pressed="full" @click="toggleFull">
@@ -546,8 +575,8 @@ const summary = computed(() => figures.value.map((f) => `${f.agent.label}: ${f.p
       </button>
     </div>
     <p v-if="loadError" class="px-2 py-1 text-xs text-danger">{{ loadError }}</p>
-    <div class="town-frame" :class="{ full }">
-      <div ref="town" class="town" tabindex="0" role="application" aria-label="Agent village. Walk with WASD or the arrow keys, press E to talk." @keydown="keydown" @keyup="keyup" @focusout="held.clear()" :style="{ aspectRatio: `${L.w} / ${L.h}` }">
+    <div class="town-frame" :class="{ full }" :style="{ '--shape': L.w / L.h }">
+      <div ref="town" class="town" tabindex="0" role="application" aria-label="Village map. Walk with WASD or the arrow keys, press E to talk." @keydown="keydown" @keyup="keyup" @focusout="held.clear()" :style="{ aspectRatio: `${L.w} / ${L.h}`, '--u': `calc(100cqw / ${L.w})` }">
         <canvas ref="canvas" :width="L.w" :height="L.h" class="canvas" aria-hidden="true" @click="groundClick" />
 
         <template v-for="s in signs" :key="s.key">
@@ -558,11 +587,10 @@ const summary = computed(() => figures.value.map((f) => `${f.agent.label}: ${f.p
         </template>
 
         <!-- the hall's door: step inside to the meeting table -->
-        <button v-if="hallDoor" type="button" class="tag" :style="{ position: 'absolute', ...hallDoor, transform: 'translate(-50%, -50%)', zIndex: 25, fontSize: `max(9px, ${u(18)})` }" @click="team.meetingOpen = true">Enter hall</button>
+        <button v-if="team && hallDoor" type="button" class="tag" :style="{ position: 'absolute', ...hallDoor, transform: 'translate(-50%, -50%)', zIndex: 25, fontSize: `max(9px, ${u(18)})` }" @click="team.meetingOpen = true">Enter hall</button>
 
-        <button v-for="e in L.exits" :key="e.to" type="button" class="tag" :style="{ position: 'absolute', [e.side]: '0.5%', top: pct(514, L.h), zIndex: 25, fontSize: `max(9px, ${u(18)})` }" @click="leaveFor(e)">
-          {{ e.side === "right" ? `${towns.names[e.to]} →` : `← ${towns.names[e.to]}` }}
-        </button>
+        <button v-for="e in L.exits" :key="e.to" type="button" class="tag" :style="exitStyle(e)" @click="leaveFor(e)">{{ exitLabel(e) }}</button>
+        <slot name="map" :building="building" />
 
         <div class="figure me" :style="{ left: pct(myPos.x, L.w), top: pct(myPos.y, L.h), zIndex: 30 }">
           <span class="tag you" :style="{ fontSize: `max(9px, ${u(18)})` }">You</span>
@@ -594,7 +622,8 @@ const summary = computed(() => figures.value.map((f) => `${f.agent.label}: ${f.p
         </div>
       </div>
     </div>
-    <p v-if="!full" class="mt-2 text-xs text-text-secondary">Agents walk to the Library to read, the Workshop to write, the Control mill to run commands (its sails turn while a command or dev server is running), the Gate to check sites, and the Town Hall when they need your approval. Move your villager with WASD, the arrow keys or a click, then press E to talk or G to wave hello. Press H by a tree, bush or garden patch to harvest, and F near the cats, dog, hens, squirrels or birds to feed them. Waving, harvesting and feeding are free: they ask no model. Clicking an agent or their house walks you there. Teammates walk over to each other to talk. Cross a bridge at the edge of the map to walk to the other town. Agents and neighbours with nothing to do stroll, fish from the bridges or feed the animals; agents stop when you come near.</p>
+    <p v-if="!full && !team" class="mt-2 text-xs text-text-secondary"><slot name="help" /></p>
+    <p v-else-if="!full" class="mt-2 text-xs text-text-secondary">Agents walk to the Library to read, the Workshop to write, the Control mill to run commands (its sails turn while a command or dev server is running), the Gate to check sites, and the Town Hall when they need your approval. Move your villager with WASD, the arrow keys or a click, then press E to talk or G to wave hello. Press H by a tree, bush or garden patch to harvest, and F near the cats, dog, hens, squirrels or birds to feed them. Waving, harvesting and feeding are free: they ask no model. Clicking an agent or their house walks you there. Teammates walk over to each other to talk. Cross a bridge at the edge of the map to walk to the other town, or south to the capital. Agents and neighbours with nothing to do stroll, fish from the bridges or feed the animals; agents stop when you come near.</p>
     <p class="sr-only" role="status" aria-live="polite">{{ summary }}</p>
   </div>
   </Teleport>
@@ -604,9 +633,9 @@ const summary = computed(() => figures.value.map((f) => `${f.agent.label}: ${f.p
 .town-frame {
   container-type: inline-size;
 }
-/* as large as the window allows, keeping the village's shape */
+/* as large as the window allows, keeping the map's shape */
 .town-frame.full {
-  width: min(100%, calc((100vh - 120px) * 1.5));
+  width: min(100%, calc((100vh - 120px) * var(--shape)));
   margin: 0 auto;
 }
 .size-button {
@@ -618,7 +647,6 @@ const summary = computed(() => figures.value.map((f) => `${f.agent.label}: ${f.p
   cursor: pointer;
 }
 .town {
-  --u: calc(100cqw / 1536);
   position: relative;
   width: 100%;
   overflow: hidden;

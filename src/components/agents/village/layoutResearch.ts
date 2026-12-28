@@ -49,5 +49,9 @@ export const layoutResearch: Layout = {
     { x: 0, y: 638, w: 116, h: 62, dir: "h" },
     { x: 740, y: 900, w: 78, h: 124, dir: "stone" },
   ],
-  exits: [{ to: "dev", x: 0, w: 28, y: 320, h: 390, arriveX: 1488, side: "left" }],
+  exits: [
+    { to: "dev", x: 0, w: 28, y: 320, h: 390, arriveX: 1488, side: "left" },
+    // south over the stone bridge
+    { to: "capital", x: 730, y: 1000, w: 98, h: 24, arriveX: 328, arriveY: 905, at: { x: 779, y: 1012 }, sign: { x: 915, y: 1003 }, side: "down" },
+  ],
 };

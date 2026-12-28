@@ -61,5 +61,9 @@ export const layoutDev: Layout = {
     { x: 317, y: 936, w: 50, h: 112, dir: "v" },
     { x: 734, y: 936, w: 52, h: 112, dir: "v" },
   ],
-  exits: [{ to: "research", x: 1508, w: 28, y: 340, h: 390, arriveX: 48, side: "right" }],
+  exits: [
+    { to: "research", x: 1508, w: 28, y: 340, h: 390, arriveX: 48, side: "right" },
+    // south over the canal
+    { to: "capital", x: 280, y: 1054, w: 540, h: 24, arriveX: 1562, arriveY: 1048, at: { x: 760, y: 1066 }, sign: { x: 890, y: 1056 }, side: "down" },
+  ],
 };
