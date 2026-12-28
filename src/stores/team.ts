@@ -230,6 +230,9 @@ export function extractJson(text: string): Record<string, unknown> | undefined {
   return undefined;
 }
 
+/** Is this a request to run a command, rather than a question about one? */
+const WANTS_COMMAND = /^\W*(?:(?:please|now|ok|okay|hey|can you|could you|would you|will you)[\s,]+)*(?:run|execute)\b|\b(?:run|execute) (?:this|the|that|these|following)\b[^.?!]*\bcommands?\b/i;
+
 /** Show a JSON value the way a person would write it. */
 function readable(v: unknown, indent = ""): string {
   if (Array.isArray(v)) return v.map((x) => `${indent}- ${readable(x, `${indent}  `).trimStart()}`).join("\n");
@@ -314,6 +317,8 @@ const defineTeam = (spec: TownSpec) => defineStore(`team-${spec.id}`, () => {
 
   const log = ref<LogEntry[]>([]);
   const running = ref(false);
+  /** Shell commands the agents have running right now. */
+  const commandsRunning = ref(0);
   const approval = ref<Approval | undefined>();
   /** What is happening right now, shown live on the page. */
   const status = ref<{ agent: string; text: string; since: number } | undefined>();
@@ -425,13 +430,17 @@ const defineTeam = (spec: TownSpec) => defineStore(`team-${spec.id}`, () => {
     resolveApproval = undefined;
     approval.value = undefined;
   }
-  function askApproval(a: Approval): Promise<boolean> {
+  async function askApproval(a: Approval): Promise<boolean> {
     const verb = { write_file: "write", run_cmd: "run", open_project: "work in", serverapp: "use ServerApp to" }[a.kind];
+    const before = notes.value[a.agent];
     setStatus(a.agent, `Waiting for your approval: ${verb} ${a.detail}`, "waiting", a.kind);
-    return new Promise((resolve) => {
+    const ok = await new Promise<boolean>((resolve) => {
       approval.value = a;
       resolveApproval = resolve;
     });
+    // back to work, so in the village they leave the Town Hall for the place where they do it
+    if (ok && before) setStatus(a.agent, before.text, "working", before.act);
+    return ok;
   }
   function stop() {
     cancelled = true;
@@ -493,7 +502,12 @@ const defineTeam = (spec: TownSpec) => defineStore(`team-${spec.id}`, () => {
         case "run_cmd": {
           const command = String(act.command ?? "");
           if (!(await askApproval({ kind: "run_cmd", agent: agent.label, detail: command }))) return "DENIED by user";
-          return await commands.teamRunCmd(dir, command);
+          commandsRunning.value++;
+          try {
+            return await commands.teamRunCmd(dir, command);
+          } finally {
+            commandsRunning.value--;
+          }
         }
         case "http_probe":
           return await commands.teamHttpProbe(String(act.url ?? ""), String(act.method ?? "GET"));
@@ -623,8 +637,9 @@ const defineTeam = (spec: TownSpec) => defineStore(`team-${spec.id}`, () => {
     const teammate: AgentDef = {
       ...mate,
       consulted: assign ? "assign" : fix ? "fix" : "answer",
-      // answering only needs to look; a job or a fix uses the teammate's own tools, with the usual approvals
-      tools: fix || assign ? mate.tools : mate.tools.filter((t) => t === "list_dir" || t === "read_file"),
+      // Answering a teammate only needs to look; a job or a fix uses the teammate's own tools, with the usual approvals.
+      // The Lead may hand out any job, and small models often word one as a question, so its questions count as jobs here.
+      tools: fix || assign || asker.id === "lead" ? mate.tools : mate.tools.filter((t) => t === "list_dir" || t === "read_file"),
       primary: talk ? { provider: "ollama", model: talk } : mate.primary,
     };
     try {
@@ -668,6 +683,8 @@ const defineTeam = (spec: TownSpec) => defineStore(`team-${spec.id}`, () => {
     // the Lead hands work to the specialists themselves; a copy of the Lead could not do it
     const canDelegate = canTeam && !isLead;
     const others = agents.value.filter((a) => a.id !== "lead").map((a) => a.id);
+    const runners = agents.value.filter((a) => a.id !== "lead" && a.tools.includes("run_cmd")).map((a) => a.id);
+    const runner = runners.includes("devops") ? "devops" : runners[0];
     const system =
       `${identity(agent)}\n${agent.prompt.trim()}\n\n${spec.context}\n` +
       `Project folder: ${root.value || "none yet"}.\n` +
@@ -684,10 +701,15 @@ const defineTeam = (spec: TownSpec) => defineStore(`team-${spec.id}`, () => {
           '{"action":"ask_teammate","to":"' + spec.examples.ask + '","question":"..."}  (a quick question only, when they know something you need)\n' +
           (isLead
             ? '{"action":"assign","to":"' + spec.examples.assign + '","task":"the whole job, with every detail needed"}  (they do the work and report back)\n' +
-              `Your job is only to plan and hand out work. ${spec.leadRule}: when the user asks for any of it, use assign.\n`
+              `Your job is only to plan and hand out work. ${spec.leadRule}: when the user asks for any of it, use assign.\n` +
+              (agent.tools.includes("run_cmd") || !runner
+                ? ""
+                : `You cannot run commands yourself, but these teammates can, on the user's own computer: ${runners.join(", ")}. When the user wants a command run, never refuse and never tell them to run it themselves. Hand it over: {"action":"assign","to":"${runner}","task":"Run this command and report its output: <the command>"}\n`)
             : '{"action":"send_back","to":"' + spec.examples.ask + '","problem":"what is wrong and where"}  (when their work has a bug; check it again afterwards)\n')
         : "") +
       (agent.consulted === "answer" ? "A teammate is asking you a question. Answer it in the summary of a finish action, in a few short sentences.\n" : "") +
+      (agent.consulted === "answer" && agent.tools.includes("run_cmd") ? "If they want something done rather than explained, do it first with your actions, then report the result.\n" : "") +
+      (agent.tools.includes("run_cmd") ? "You really can run commands on the user's computer with run_cmd; the user approves each one. When asked to run a command, use run_cmd. Never say you cannot, and never make up its output.\n" : "") +
       (agent.consulted === "assign" ? "The Lead handed you a job. Do it, then finish with a short report of what you did.\n" : "") +
       (agent.consulted === "fix" ? "A teammate sent work back to you. Fix it, then finish with a short report of what you changed.\n" : "") +
       (agent.helperOf ? "You are a helper: do only this job, then finish with a short report of what you found or changed.\n" : "") +
@@ -709,6 +731,12 @@ const defineTeam = (spec: TownSpec) => defineStore(`team-${spec.id}`, () => {
     let repeats = 0;
     let errorsInRow = 0;
     const limit = maxStepRounds.value;
+    // Small models sometimes refuse to run a command, or invent its output. They get one reminder before an answer counts.
+    const canRun = agent.tools.includes("run_cmd");
+    let remind = (canRun || (isLead && canTeam && !!runner)) && WANTS_COMMAND.test(task);
+    const reminder = "You answered without running anything, so there is no real output yet. If you were asked to run a command, do it now by replying with only this: " +
+      (canRun ? '{"action":"run_cmd","command":"<the command>"}' : `{"action":"assign","to":"${runner}","task":"Run this command and report its output: <the command>"}`) +
+      ". If you were not asked to run one, use finish with your answer.";
     for (let round = 0; round < limit; round++) {
       if (taskRounds >= maxTaskRounds.value) return paused(`Reached the limit of ${maxTaskRounds.value} rounds for this task.`);
       taskRounds++;
@@ -719,6 +747,13 @@ const defineTeam = (spec: TownSpec) => defineStore(`team-${spec.id}`, () => {
       const act = extractJson(reply);
       let sig: string;
       let failed = false;
+      const answering = !act || typeof act.action !== "string" ? !reply.includes('"action"') : act.action === "finish";
+      if (remind && answering) {
+        remind = false;
+        msgs.push({ role: "user", content: reminder });
+        continue;
+      }
+      if (!answering && act && ["run_cmd", "assign", "delegate", "ask_teammate"].includes(String(act.action))) remind = false;
       // small models often just talk back; in a chat that is a perfectly good answer
       if ((chat || agent.consulted === "answer") && (!act || typeof act.action !== "string") && !reply.includes('"action"')) return { outcome: { done: true, summary: chatText(reply) }, msgs };
       if (!act || typeof act.action !== "string") {
@@ -1284,7 +1319,7 @@ const defineTeam = (spec: TownSpec) => defineStore(`team-${spec.id}`, () => {
   /** What you are typing in the task box, kept while you visit another town. */
   const draft = ref("");
 
-  return { draft, defaults: spec.agents, placeholder: spec.placeholder, newPrompt: spec.newPrompt, meetingTask, meeting, speaking, meetingOpen, meet, stopMeeting, clearMeeting, actOnMeeting, chats, talk, asides, isBusy, stopAside, clearChat, helpers, maxStepRounds, maxTaskRounds, resume, continueRun, isEdited, saveAgent, removeAgent, agents, root, autoWrites, autoApp, talkModel, visit, keySet, log, running, approval, status, notes, refreshKey, setKey, reset, decide, stop, run };
+  return { draft, defaults: spec.agents, placeholder: spec.placeholder, newPrompt: spec.newPrompt, meetingTask, meeting, speaking, meetingOpen, meet, stopMeeting, clearMeeting, actOnMeeting, chats, talk, asides, isBusy, stopAside, clearChat, helpers, maxStepRounds, maxTaskRounds, resume, continueRun, isEdited, saveAgent, removeAgent, agents, root, autoWrites, autoApp, talkModel, visit, keySet, log, running, approval, status, notes, refreshKey, setKey, reset, decide, stop, run, commandsRunning };
 });
 
 const teams = { dev: defineTeam(TOWN_SPECS.dev), research: defineTeam(TOWN_SPECS.research) };

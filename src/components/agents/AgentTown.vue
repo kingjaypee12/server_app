@@ -3,12 +3,14 @@ import { Maximize2, Minimize2, Users } from "lucide-vue-next";
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
 import { positionOf, useTeamStore } from "../../stores/team";
 import type { AgentDef, AgentNote, Phase } from "../../stores/team";
+import { useTerminalsStore } from "../../stores/terminals";
 import { useTownsStore, type TownId } from "../../stores/towns";
 import { boxOf, canStand, createScene, findPath, follow, L, loadSprites, nearestFree, useMap, type Exit, type Pt, type VillageObject, type Walker } from "./village/engine";
 import { createFishing } from "./village/fishing";
 import { createForage } from "./village/forage";
 import { createGreetings } from "./village/greetings";
 import { createLife, roadSpot } from "./village/life";
+import { createMill } from "./village/mill";
 
 const props = defineProps<{ agents: AgentDef[]; notes: Record<string, AgentNote>; chatting?: string; visit?: { who: string; to: string } }>();
 const emit = defineEmits<{ talk: [agent: AgentDef] }>();
@@ -407,6 +409,11 @@ function step(dt: number): boolean {
 
 // ---------------------------------------------------------------- drawing
 
+/** The control mill turns while an agent's command or a dev server started in ServerApp is running. */
+const mill = createMill();
+const terminals = useTerminalsStore();
+const commandRunning = computed(() => team.commandsRunning > 0 || terminals.tabs.some((t) => t.command && !t.exited));
+
 const canvas = ref<HTMLCanvasElement>();
 const loadError = ref<string>();
 let scene: ReturnType<typeof createScene> | undefined;
@@ -415,7 +422,8 @@ let last = 0;
 let gone = false;
 function frame(ts: number) {
   raf = requestAnimationFrame(frame);
-  if (ts - last < 33) return;
+  // about 30 pictures a second is plenty for walking, but slow turning needs every one the screen can show
+  if (ts - last < (mill.turning() ? 12 : 33)) return;
   const dt = Math.min(0.1, (ts - last) / 1000);
   last = ts;
   if (step(dt)) publish();
@@ -426,6 +434,7 @@ function frame(ts: number) {
   if (!reduced) {
     life.step(dt, me);
     fishing.step(dt, me);
+    mill.step(dt, commandRunning.value);
   }
   greetings.step(dt, [...actors.values()]);
   forage.step(dt);
@@ -447,7 +456,7 @@ onMounted(async () => {
     const ctx = canvas.value?.getContext("2d");
     if (gone || !ctx) return;
     animalSheet = imgs.animals;
-    scene = createScene(imgs, ctx);
+    scene = createScene(imgs, ctx, mill.angle);
     draw(0);
     raf = requestAnimationFrame(frame);
   } catch (e) {
@@ -505,12 +514,13 @@ const boxStyle = (o: VillageObject) => {
   const b = boxOf(o);
   return { left: pct(b.x, L.w), top: pct(b.y, L.h), width: pct(b.w, L.w), height: pct(b.h, L.h) };
 };
-/** A sign sits on the roof of its building. */
+/** A sign sits on the roof of its building; the mill's goes above the sails so it does not hide them turning. */
 const signStyle = (s: Site) => {
   const b = s.object ? boxOf(s.object) : undefined;
   // the gate is the south bridge, so its sign stands beside it
   const x = b ? s.spot.x : s.spot.x - 130;
-  const y = b ? Math.max(6, b.y + b.h * 0.14) : s.spot.y - 24;
+  const roof = b && (s.object![0] === L.sails.on ? L.sails.y - L.sails.size / 2 - 36 : b.y + b.h * 0.14);
+  const y = roof === undefined ? s.spot.y - 24 : Math.max(6, roof);
   return { left: pct(x, L.w), top: pct(y, L.h), fontSize: `max(9px, ${u(20)})` };
 };
 const hall = PLACES.hall.object;
@@ -584,7 +594,7 @@ const summary = computed(() => figures.value.map((f) => `${f.agent.label}: ${f.p
         </div>
       </div>
     </div>
-    <p v-if="!full" class="mt-2 text-xs text-text-secondary">Agents walk to the Library to read, the Workshop to write, the Control mill to run commands, the Gate to check sites, and the Town Hall when they need your approval. Move your villager with WASD, the arrow keys or a click, then press E to talk or G to wave hello. Press H by a tree, bush or garden patch to harvest, and F near the cats, dog, hens, squirrels or birds to feed them. Waving, harvesting and feeding are free: they ask no model. Clicking an agent or their house walks you there. Teammates walk over to each other to talk. Cross a bridge at the edge of the map to walk to the other town. Agents and neighbours with nothing to do stroll, fish from the bridges or feed the animals; agents stop when you come near.</p>
+    <p v-if="!full" class="mt-2 text-xs text-text-secondary">Agents walk to the Library to read, the Workshop to write, the Control mill to run commands (its sails turn while a command or dev server is running), the Gate to check sites, and the Town Hall when they need your approval. Move your villager with WASD, the arrow keys or a click, then press E to talk or G to wave hello. Press H by a tree, bush or garden patch to harvest, and F near the cats, dog, hens, squirrels or birds to feed them. Waving, harvesting and feeding are free: they ask no model. Clicking an agent or their house walks you there. Teammates walk over to each other to talk. Cross a bridge at the edge of the map to walk to the other town. Agents and neighbours with nothing to do stroll, fish from the bridges or feed the animals; agents stop when you come near.</p>
     <p class="sr-only" role="status" aria-live="polite">{{ summary }}</p>
   </div>
   </Teleport>

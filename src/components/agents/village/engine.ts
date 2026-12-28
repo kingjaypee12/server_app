@@ -46,6 +46,8 @@ export interface Layout {
   /** A sheet of painted animals. */
   animals: string;
   objects: VillageObject[];
+  /** The windmill's sails: the building they belong to, their picture, its size on the map and the hub they turn on. */
+  sails: { on: string; file: string; size: number; x: number; y: number };
   roads: number[][];
   /** Grass inside the roads: x, y, w, h and, for a garden block that is not walked over, a corner radius. */
   beds: number[][];
@@ -84,7 +86,7 @@ export function loadSprites(): Promise<Images> {
     names
       .filter((name) => !ASSETS[name].painted)
       .map((name) => [name, `${name}.png`])
-      .concat([["backdrop", L.backdrop], ["people", PAINTED.file], ["fishing", FISHING.file], ["animals", L.animals]])
+      .concat([["backdrop", L.backdrop], ["people", PAINTED.file], ["fishing", FISHING.file], ["animals", L.animals], ["sails", L.sails.file]])
       .map(
       ([name, file]) =>
         new Promise<void>((ok, no) => {
@@ -320,7 +322,8 @@ export interface Extra {
   draw: (ctx: Ctx) => void;
 }
 
-export function createScene(imgs: Images, ctx: Ctx) {
+/** `turn` says how far the windmill's sails have turned, in radians. */
+export function createScene(imgs: Images, ctx: Ctx, turn: () => number = () => 0) {
   let seed = 7;
   const rand = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
   function sprite(name: string, x: number, y: number, s: number) {
@@ -336,6 +339,17 @@ export function createScene(imgs: Images, ctx: Ctx) {
     ctx.fillStyle = gr;
     ctx.fillRect(x - r, y - r, r * 2, r * 2);
   }
+  function sails() {
+    const { x, y, size } = L.sails;
+    ctx.save();
+    // the turning edges are only smooth if nothing is rounded to whole pixels
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.translate(x, y);
+    ctx.rotate(turn());
+    ctx.drawImage(imgs.sails, -size / 2, -size / 2, size, size);
+    ctx.restore();
+  }
   function object(o: VillageObject, t: number, lit: boolean) {
     const [name, x, y, s] = o;
     if (ASSETS[name].painted) return;
@@ -348,6 +362,7 @@ export function createScene(imgs: Images, ctx: Ctx) {
       glow(x, y - box.h * 0.28, box.w * 0.4, 0.28);
       ctx.globalCompositeOperation = "source-over";
     }
+    if (name === L.sails.on) sails();
     if (ASSETS[name].glow) glow(x, y - box.h + ASSETS[name].glow!, 26 + Math.sin(t * 7 + x) * 3, 0.45);
   }
   function walker(w: Walker, t: number) {

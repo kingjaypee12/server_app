@@ -11,6 +11,7 @@ export const layoutDev: Layout = {
   backdrop: "dev/town.webp",
   animals: "research/animals.png",
   objects: objects as unknown as VillageObject[],
+  sails: { on: "dev/windmill", file: "dev/sails.png", size: 216, x: 181.2, y: 114 },
   roads: [
     [0, 362, 1420, 46],
     [118, 662, 1318, 42],
